@@ -78,9 +78,12 @@ suite('Minimum Supported VS Code Compatibility Suite', () => {
         assert.strictEqual(typesVersion, '~1.93.0', '@types/vscode must match declared minimum 1.93.0');
         assert.strictEqual(pkg.enabledApiProposals, undefined, 'Extension must not depend on VS Code proposed APIs');
 
-        // .vscode-test.js pins both unitTests and e2eTests to exact minimum 1.93.0
+        // .vscode-test.js pins unitTests, e2eTests, and pythonBddMatrixTests to exact minimum 1.93.0
         const pinnedMatches = testConfigSource.match(/version:\s*['"]1\.93\.0['"]/g) ?? [];
-        assert.strictEqual(pinnedMatches.length, 2, 'Both unitTests and e2eTests must run against declared minimum VS Code 1.93.0');
+        assert.ok(
+            pinnedMatches.length >= 3,
+            `Expected unitTests, e2eTests, and pythonBddMatrixTests to run against declared minimum VS Code 1.93.0 (found ${pinnedMatches.length})`
+        );
 
         // esbuild.js pins explicit Node runtime targets compatible with VS Code 1.93.0 (Node 20) and CLI (>=18)
         assert.ok(esbuildSource.includes("target: 'node20'"), 'Extension bundle must target node20 for VS Code 1.93.0 Extension Host');

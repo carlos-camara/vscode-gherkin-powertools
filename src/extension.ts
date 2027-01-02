@@ -24,6 +24,8 @@ import { WorkspaceGraph } from './graph';
 import { metricsLogger } from './metrics';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
+import { PytestBddDiscoveryService } from './frameworks/pytestBddDiscovery';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 import { registerExecutionListeners, disposeAllActiveExecutions } from './execution';
 import { showDiagnosticsReport, disposeDiagnosticsChannel } from './diagnostics';
 import { FirstRunExperience, runDeferredOnboarding } from './onboarding';
@@ -191,7 +193,9 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
-        metricsLogger.bind(context);
+        if (!lifecycle.register(metricsLogger.bindForLifecycle())) {
+            return;
+        }
         if (!lifecycle.register(...registerExecutionListeners())) {
             return;
         }
@@ -201,19 +205,37 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         discoveryService.eventBus = eventBus;
         featureDiscoveryService.configService = configService;
         featureDiscoveryService.eventBus = eventBus;
+        const pytestBddDiscovery = new PytestBddDiscoveryService();
+        pytestBddDiscovery.configService = configService;
+        pytestBddDiscovery.eventBus = eventBus;
+        if (!lifecycle.register(pytestBddDiscovery)) {
+            return;
+        }
+
+        const pytestBddEditor = new PytestBddEditorIntelligenceService(
+            configService,
+            pytestBddDiscovery,
+            eventBus
+        );
+        if (!lifecycle.register(pytestBddEditor)) {
+            return;
+        }
 
         const executionStore = new ExecutionResultStore();
         if (!lifecycle.register(executionStore)) {
             return;
         }
 
-        const executionAdapters = createDefaultExecutionAdapterRegistry();
+        const executionAdapters = createDefaultExecutionAdapterRegistry({
+            extensionPath: context.extensionPath
+        });
         const testController = new GherkinTestController(
             context,
             configService,
             undefined,
             executionStore,
-            executionAdapters
+            executionAdapters,
+            pytestBddEditor
         );
         testController.setEventBus(eventBus);
         if (!lifecycle.register(testController)) {
@@ -309,9 +331,12 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
 
         // 4. Action Services & Command Modules
         const refactoringService = new StepRefactoringService(workspaceGraph, symbolCache);
-        const renameProvider = new GherkinRenameProvider(refactoringService, workspaceGraph);
-        const referenceProvider = new GherkinReferenceProvider(workspaceGraph, symbolCache);
+        const renameProvider = new GherkinRenameProvider(refactoringService, workspaceGraph, pytestBddEditor);
+        const referenceProvider = new GherkinReferenceProvider(workspaceGraph, symbolCache, pytestBddEditor);
         const impactCodeLensProvider = new ImpactCodeLensProvider(workspaceGraph);
+        if (!lifecycle.register(impactCodeLensProvider)) {
+            return;
+        }
         const formatter = new GherkinFormattingEditProvider(configService);
         const symbolProvider = new GherkinDocumentSymbolProvider();
 
@@ -324,7 +349,8 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 impactCodeLensProvider,
                 eventBus,
                 discoveryService,
-                featureDiscoveryService
+                featureDiscoveryService,
+                pytestBddDiscovery
             },
             options.bootstrapDelayMs ?? 2000,
             {
@@ -349,7 +375,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             }
         );
         activeBootstrapRef = bootstrap;
-        const indexingFeedback = new IndexingFeedbackController(bootstrap);
+        const indexingFeedback = new IndexingFeedbackController(bootstrap, { workspaceGraph });
         if (!lifecycle.register(bootstrap, indexingFeedback)) {
             return;
         }
@@ -357,7 +383,14 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         // 6. Contextual Subscriptions for commands
         if (!lifecycle.register(
             ...registerWalkthroughCommands(formatter, configService),
-            ...registerProductionCommands({ configService, refactoringService, symbolCache, eventBus })
+            ...registerProductionCommands({
+                configService,
+                refactoringService,
+                symbolCache,
+                eventBus,
+                testController,
+                pytestBddEditor
+            })
         )) {
             return;
         }
@@ -371,7 +404,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 vscode.window.showInformationMessage("Feature recommendations reset.");
             }),
             vscode.commands.registerCommand('gherkinPowerTools.internal.recordCompletion', (ids: string | string[]) => { rankingService.recordCompletion(ids); }),
-            vscode.commands.registerCommand('gherkinPowerTools.showGherkinHealth', () => showProjectHealthDashboard(context, workspaceGraph, symbolCache, configService)),
+            vscode.commands.registerCommand('gherkinPowerTools.showGherkinHealth', () => showProjectHealthDashboard(context, workspaceGraph, symbolCache, configService, pytestBddEditor)),
             vscode.commands.registerCommand('gherkinPowerTools.analytics.exportHistory', async () => {
                 const history = new MetricsHistory(context);
                 const data = history.exportHistory();
@@ -388,7 +421,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 return explainCompletionRanking(symbolCache, rankingService, completionContextCache);
             }),
             vscode.commands.registerCommand('gherkinPowerTools.diagnoseWorkspace', () => {
-                return showDiagnosticsReport(context, symbolCache, featureCache, configService, bootstrap);
+                return showDiagnosticsReport(context, symbolCache, featureCache, configService, bootstrap, undefined, workspaceGraph);
             }),
             vscode.commands.registerCommand('gherkinPowerTools.showIndexingStatus', () => {
                 return indexingFeedback.showStatusQuickPick();
@@ -448,7 +481,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         }
 
         // 7. Providers Initialization
-        const linter = new GherkinLinter(symbolCache, configService);
+        const linter = new GherkinLinter(symbolCache, configService, pytestBddEditor);
         linter.setWorkspaceGraph(workspaceGraph);
         linter.setEventBus(eventBus);
 
@@ -472,6 +505,8 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             linter,
             antiPatternDiagnostics,
             executionStore,
+            pytestBddDiscovery,
+            pytestBddEditor,
             eventBus
         });
         if (!lifecycle.register(fileLifecycle)) {
@@ -485,8 +520,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 }
                 const uri = vscode.Uri.parse(uriString);
                 const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-                const workspaceRoot = workspaceFolder ? workspaceFolder.uri.fsPath : undefined;
-                if (!workspaceRoot) {
+                if (!workspaceFolder) {
                     vscode.window.showErrorMessage("Cannot suppress finding outside of a workspace.");
                     return;
                 }
@@ -503,12 +537,13 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     return; // User cancelled
                 }
 
-                const engine = new SuppressionEngine(workspaceRoot);
+                const engine = new SuppressionEngine(workspaceFolder.uri, { deferLoad: true });
 
                 try {
-                    engine.addSuppression({
+                    await engine.loadAsync();
+                    await engine.addSuppressionAsync({
                         ruleId,
-                        uri: uri.fsPath, // engine.addSuppression resolves relative
+                        uri: uri.toString(),
                         scopeType,
                         scopeValue,
                         reason,
@@ -563,8 +598,19 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
+        const definitionProvider = new GherkinDefinitionProvider(symbolCache, environmentIndex, pytestBddEditor);
+        const hoverProvider = new GherkinHoverProvider(symbolCache, featureCache, environmentIndex, pytestBddEditor);
+        const completionProvider = new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache, featureCache, environmentIndex, pytestBddEditor);
+        const codeActionProvider = new GherkinCodeActionProvider(symbolCache, pytestBddEditor);
         const inlayHintsProvider = new GherkinInlayHintsProvider(symbolCache);
         const foldingRangeProvider = new GherkinFoldingRangeProvider();
+
+        if (!lifecycle.register(
+            vscode.languages.registerDefinitionProvider({ language: 'python' }, definitionProvider),
+            vscode.languages.registerHoverProvider({ language: 'python' }, hoverProvider)
+        )) {
+            return;
+        }
 
         for (const language of GHERKIN_LANGUAGES) {
             if (!lifecycle.register(
@@ -573,10 +619,10 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 vscode.languages.registerOnTypeFormattingEditProvider({ language }, formatter, '|', '\n'),
                 vscode.languages.registerDocumentSymbolProvider({ language }, symbolProvider),
                 vscode.languages.registerFoldingRangeProvider({ language }, foldingRangeProvider),
-                vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache, environmentIndex)),
-                vscode.languages.registerCompletionItemProvider({ language }, new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache, featureCache, environmentIndex), ' ', '<', '@'),
-                vscode.languages.registerHoverProvider({ language }, new GherkinHoverProvider(symbolCache, featureCache, environmentIndex)),
-                vscode.languages.registerCodeActionsProvider({ language }, new GherkinCodeActionProvider(), { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
+                vscode.languages.registerDefinitionProvider({ language }, definitionProvider),
+                vscode.languages.registerCompletionItemProvider({ language }, completionProvider, ' ', '<', '@'),
+                vscode.languages.registerHoverProvider({ language }, hoverProvider),
+                vscode.languages.registerCodeActionsProvider({ language }, codeActionProvider, { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
                 vscode.languages.registerRenameProvider({ language }, renameProvider),
                 vscode.languages.registerReferenceProvider({ language }, referenceProvider),
                 vscode.languages.registerInlayHintsProvider({ language }, inlayHintsProvider)
@@ -692,13 +738,21 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 }
                 if (e.added.length > 0) {
                     clearBehaveProjectConfigCache();
+                    symbolCache.refreshWorkspaceScopes();
                     for (const added of e.added) {
                         void configService.loadConfiguration(added.uri).catch(err => {
                             logger.error(`Error loading configuration for added folder: ${err}`);
                         });
                     }
+                    discoveryService.invalidateScanCache();
+                    featureDiscoveryService.invalidateScanCache();
                     discoveryService.setupWatchers();
                     featureDiscoveryService.setupWatchers();
+                    pytestBddDiscovery.setupWatchers();
+                    for (const added of e.added) {
+                        eventBus.publish({ type: 'stepDiscoveryConfigChanged', folder: added });
+                        eventBus.publish({ type: 'featureDiscoveryConfigChanged', folder: added });
+                    }
                 }
             }),
             vscode.window.onDidChangeActiveTextEditor(editor => {
@@ -717,6 +771,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                             logger.error(`Error during post-trust legacy migration: ${err}`);
                         });
                         configService.invalidateCache();
+                        executionSidebar.refreshImmediate();
                         for (const doc of vscode.workspace.textDocuments) {
                             if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
                                 linter.immediateLint(doc);

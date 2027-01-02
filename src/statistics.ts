@@ -1,10 +1,19 @@
 import * as fs from 'fs';
 import * as vscode from 'vscode';
 import { logger } from './logger';
-import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
+import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, StepDefNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
+import {
+    PytestBddAnalyzedFeatureInput,
+    PytestBddRoutingProvider,
+    PytestBddStaticSnapshotLike,
+    analyzePytestBddProjectHealth,
+    extractAnalyzedFeatureFromGherkinDocument
+} from './frameworks/pytestBddWorkspaceAnalytics';
+import { ProjectHealthMetrics, WorkspaceFrameworkHealthSummary, WorkspaceFrameworkUncertainty } from './healthMetricsTypes';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 import { getUriBaseName, NavigationProbeResult, probeNavigationTarget } from './utils/sourceNavigation';
 import { getWorkspaceTrustMessage, isWorkspaceTrusted, promptWorkspaceTrustWarning } from './utils/workspaceTrust';
 import { StepAnalyzer } from './stepAnalyzer';
@@ -14,7 +23,6 @@ import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rule
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
-import { ProjectHealthMetrics } from './healthMetricsTypes';
 import {
     assertValidWebviewNonce,
     buildWebviewCsp,
@@ -29,7 +37,13 @@ import {
     sanitizeNonNegativeInt
 } from './webview/security';
 import { getSharedStatusStateStyles, getSharedWebviewThemeStyles } from './webview/themeTokens';
-import { getCurrentWorkspaceStateSignature } from './webview/statePersistence';
+import {
+    PersistedHealthDashboardViewState,
+    buildPersistedHealthDashboardViewState,
+    getCurrentWorkspaceStateSignature,
+    loadPersistedHealthDashboardState,
+    savePersistedHealthDashboardState
+} from './webview/statePersistence';
 import {
     HEALTH_DASHBOARD_PROTOCOL_VERSION,
     validateHealthDashboardMessage
@@ -79,6 +93,7 @@ export interface HealthDashboardMessageHostDeps {
     isWorkspaceTrusted?: () => boolean;
     enforceSourceScope?: boolean;
     workspaceFolders?: readonly vscode.WorkspaceFolder[];
+    saveViewState?: (expandedPanels: string[], activeFilterType: string) => Promise<void> | void;
 }
 
 /**
@@ -117,6 +132,7 @@ export function isAllowedDashboardSourceUri(
             return true;
         }
     }
+    if (matchesAny(metrics.frameworkSummary?.uncertainties?.map(u => u.uri))) return true;
     return false;
 }
 
@@ -240,6 +256,13 @@ export async function handleHealthDashboardMessage(
             await exec('gherkinPowerTools.showGherkinHealth');
             return true;
         }
+
+        case 'saveViewState': {
+            if (deps.saveViewState) {
+                await deps.saveViewState(msg.expandedPanels, msg.activeFilterType);
+            }
+            return true;
+        }
     }
 }
 
@@ -346,11 +369,145 @@ export async function resolveBundledChartJsUri(
     return webview.asWebviewUri(chartUri).toString();
 }
 
+function filterDashboardAntiPatternsByOwner(
+    antiPatterns: AntiPattern[],
+    matchesOwner: (uriString: string) => boolean,
+    includeProjectWide: boolean
+): AntiPattern[] {
+    const filtered: AntiPattern[] = [];
+    for (const pattern of antiPatterns) {
+        if (pattern.affectedItems && pattern.affectedItems.length > 0) {
+            const ownedItems = pattern.affectedItems.filter(item => item.uri && matchesOwner(item.uri));
+            if (ownedItems.length > 0) {
+                filtered.push({
+                    ...pattern,
+                    affectedItems: ownedItems,
+                    affectedFiles: Array.from(new Set(ownedItems.map(i => i.uri)))
+                });
+            }
+        } else if (pattern.affectedFiles && pattern.affectedFiles.length > 0) {
+            const ownedFiles = pattern.affectedFiles.filter(uri => matchesOwner(uri));
+            if (ownedFiles.length > 0) {
+                filtered.push({
+                    ...pattern,
+                    affectedFiles: ownedFiles
+                });
+            }
+        } else if (includeProjectWide) {
+            filtered.push({ ...pattern });
+        }
+    }
+    return filtered;
+}
+
+function applySuppressionEngineToRecommendations(
+    recommendations: AntiPattern[],
+    suppressionEngine: SuppressionEngine
+): AntiPattern[] {
+    const active: AntiPattern[] = [];
+    for (const rec of recommendations) {
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            const remainingItems = rec.affectedItems.filter(item =>
+                !suppressionEngine.isSuppressed(rec.id, item.uri, item.scopeType, item.scopeValue)
+            );
+            if (remainingItems.length > 0) {
+                active.push({
+                    ...rec,
+                    affectedItems: remainingItems,
+                    affectedFiles: Array.from(new Set(remainingItems.map(i => i.uri)))
+                });
+            }
+        } else if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            const remainingFiles = rec.affectedFiles.filter(uri =>
+                !suppressionEngine.isSuppressed(rec.id, uri)
+            );
+            if (remainingFiles.length > 0) {
+                active.push({
+                    ...rec,
+                    affectedFiles: remainingFiles
+                });
+            }
+        } else {
+            active.push({ ...rec });
+        }
+    }
+    return active;
+}
+
+function mergeCanonicalScopedRecommendations(scoped: AntiPattern[]): AntiPattern[] {
+    const mergedByKey = new Map<string, AntiPattern>();
+    for (const rec of scoped) {
+        const key = `${rec.id}::${rec.severity}`;
+        const existing = mergedByKey.get(key);
+        if (!existing) {
+            mergedByKey.set(key, {
+                ...rec,
+                affectedItems: rec.affectedItems ? [...rec.affectedItems] : undefined,
+                affectedFiles: rec.affectedFiles ? [...rec.affectedFiles] : []
+            });
+            continue;
+        }
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            const combined = [...(existing.affectedItems ?? []), ...rec.affectedItems];
+            const seen = new Set<string>();
+            const deduped: NonNullable<AntiPattern['affectedItems']> = [];
+            for (const item of combined) {
+                const itemKey = `${ResourceIdentity.getCanonicalUriString(item.uri)}::${item.line ?? 0}::${item.label}`;
+                if (!seen.has(itemKey)) {
+                    seen.add(itemKey);
+                    deduped.push(item);
+                }
+            }
+            existing.affectedItems = deduped;
+            existing.affectedFiles = Array.from(new Set(deduped.map(i => i.uri)));
+        } else if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            const seen = new Set<string>();
+            const dedupedFiles: string[] = [];
+            for (const fileUri of [...existing.affectedFiles, ...rec.affectedFiles]) {
+                const canon = ResourceIdentity.getCanonicalUriString(fileUri);
+                if (!seen.has(canon)) {
+                    seen.add(canon);
+                    dedupedFiles.push(fileUri);
+                }
+            }
+            existing.affectedFiles = dedupedFiles;
+        }
+    }
+
+    const result = Array.from(mergedByKey.values());
+    for (const rec of result) {
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            rec.affectedItems.sort((a, b) => {
+                const ua = ResourceIdentity.getCanonicalUriString(a.uri);
+                const ub = ResourceIdentity.getCanonicalUriString(b.uri);
+                if (ua !== ub) return ua.localeCompare(ub);
+                const la = a.line ?? 0;
+                const lb = b.line ?? 0;
+                if (la !== lb) return la - lb;
+                return a.label.localeCompare(b.label);
+            });
+        }
+        if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            rec.affectedFiles.sort((a, b) =>
+                ResourceIdentity.getCanonicalUriString(a).localeCompare(ResourceIdentity.getCanonicalUriString(b))
+            );
+        }
+    }
+    return result;
+}
+
+export interface DashboardSuppressionLink {
+    readonly folderName: string;
+    readonly uri: string;
+    readonly count: number;
+}
+
 export async function showProjectHealthDashboard(
     context: vscode.ExtensionContext,
     graph: WorkspaceGraph,
     symbolCache: SymbolCache,
-    configService?: ConfigurationService
+    configService?: ConfigurationService,
+    pytestBddEditor?: PytestBddRoutingProvider
 ) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
     if (currentPanel && !currentPanelDisposed) {
@@ -383,68 +540,196 @@ export async function showProjectHealthDashboard(
     const requestId = ++currentDashboardRenderRequestId;
     const isPanelActive = () => !currentPanelDisposed && currentPanel === panel;
     const isCurrentRequest = () => isPanelActive() && requestId === currentDashboardRenderRequestId;
+    const initialFolders = [...(vscode.workspace.workspaceFolders ?? [])];
 
     panel.webview.html = getLoadingHtml();
 
     try {
-        const { metrics, recommendations, snapshots, suppressedCount, suppressionsUri } = await vscode.window.withProgress({
+        const { metrics, recommendations, snapshots, suppressedCount, suppressionsUri, suppressionsLinks } = await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: "Calculating Gherkin Health & Anti-patterns",
             cancellable: false
         }, async () => {
             await graph.initialize();
-            const metrics = await calculateHealthMetrics(graph, symbolCache);
-            const workspaceFolders = vscode.workspace.workspaceFolders;
-            const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
-            const workspaceRoot = workspaceUri ? workspaceUri.fsPath : undefined;
+            const metrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
+            const liveFolders = [...(vscode.workspace.workspaceFolders ?? [])];
+            const removedRoots = initialFolders.filter(
+                initial => !liveFolders.some(live => ResourceIdentity.areEqual(live.uri, initial.uri))
+            );
+            const isUnderRemovedRoot = (uriStr: string): boolean => {
+                if (removedRoots.length === 0) return false;
+                try {
+                    const parsed = vscode.Uri.parse(uriStr);
+                    return removedRoots.some(r => ResourceIdentity.isUriUnderRoot(parsed, r.uri));
+                } catch {
+                    return false;
+                }
+            };
+
+            const sortedFolders = [...liveFolders].sort((a, b) =>
+                ResourceIdentity.getCanonicalUriString(a.uri).localeCompare(ResourceIdentity.getCanonicalUriString(b.uri))
+            );
 
             const engine = new AntiPatternEngine();
-            const ruleConfig = resolveDashboardRules(configService, workspaceUri);
-            const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
+            let activeRecommendations: AntiPattern[] = [];
+            let suppressedCount = 0;
+            const suppressionsLinks: DashboardSuppressionLink[] = [];
 
-            const suppressionEngine = new SuppressionEngine(workspaceRoot);
-            const suppressedCount = suppressionEngine.getSuppressedCount();
-
-            // Filter out suppressed recommendations from the dashboard view
-            const activeRecommendations = recommendations.filter(rec => {
-                if (rec.affectedItems && rec.affectedItems.length > 0) {
-                    rec.affectedItems = rec.affectedItems.filter(item =>
-                        !suppressionEngine.isSuppressed(rec.id, item.uri, item.scopeType, item.scopeValue)
-                    );
-                    return rec.affectedItems.length > 0;
-                } else if (rec.affectedFiles && rec.affectedFiles.length > 0) {
-                    rec.affectedFiles = rec.affectedFiles.filter(uri =>
-                        !suppressionEngine.isSuppressed(rec.id, uri)
-                    );
-                    return rec.affectedFiles.length > 0;
+            if (sortedFolders.length <= 1) {
+                const scopeFolder = sortedFolders[0];
+                const scopeUri = scopeFolder?.uri;
+                const ruleConfig = resolveDashboardRules(configService, scopeUri);
+                const profile = vscode.workspace.getConfiguration('gherkinPowerTools', scopeUri).get<string>('profile', 'default');
+                let generated = engine.generateAntiPatterns(graph, metrics, { profile: profile as any, rules: ruleConfig });
+                if (removedRoots.length > 0) {
+                    generated = filterDashboardAntiPatternsByOwner(generated, uriStr => !isUnderRemovedRoot(uriStr), true);
                 }
-                return true;
-            });
 
+                const suppressionEngine = new SuppressionEngine(scopeUri, { deferLoad: true });
+                await suppressionEngine.loadAsync();
+                suppressedCount = suppressionEngine.getSuppressedCount();
+                if (scopeFolder && suppressedCount > 0) {
+                    suppressionsLinks.push({
+                        folderName: scopeFolder.name,
+                        uri: vscode.Uri.joinPath(scopeFolder.uri, '.gherkin-pt-suppressions.json').toString(),
+                        count: suppressedCount
+                    });
+                }
+
+                activeRecommendations = applySuppressionEngineToRecommendations(generated, suppressionEngine);
+            } else {
+                // Multi-root workspace: evaluate each folder with its own effective rules, profile,
+                // and suppression store (supporting both local and remote URIs), then merge canonically
+                // so folder ordering [A, B] vs [B, A] never changes findings, suppressions, or counts.
+                const scopedPatterns: AntiPattern[] = [];
+                let includedProjectWide = false;
+
+                const preloadedEngines = new Map<string, SuppressionEngine>();
+                await Promise.all(
+                    sortedFolders.map(async folder => {
+                        const key = ResourceIdentity.getCanonicalUriString(folder.uri);
+                        const suppEngine = new SuppressionEngine(folder.uri, { deferLoad: true });
+                        await suppEngine.loadAsync();
+                        preloadedEngines.set(key, suppEngine);
+                    })
+                );
+
+                for (const folder of sortedFolders) {
+                    const folderKey = ResourceIdentity.getCanonicalUriString(folder.uri);
+                    const folderSuppEngine = preloadedEngines.get(folderKey) ?? new SuppressionEngine(folder.uri, { deferLoad: true });
+                    const folderSuppressed = folderSuppEngine.getSuppressedCount();
+                    suppressedCount += folderSuppressed;
+                    if (folderSuppressed > 0) {
+                        suppressionsLinks.push({
+                            folderName: folder.name,
+                            uri: vscode.Uri.joinPath(folder.uri, '.gherkin-pt-suppressions.json').toString(),
+                            count: folderSuppressed
+                        });
+                    }
+
+                    const folderAntiPatternsCfg = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', folder.uri);
+                    if (!folderAntiPatternsCfg.get<boolean>('enabled', true)) {
+                        continue;
+                    }
+                    const folderRules = resolveDashboardRules(configService, folder.uri);
+                    const folderProfile = vscode.workspace.getConfiguration('gherkinPowerTools', folder.uri).get<string>('profile', 'default');
+                    const generated = engine.generateAntiPatterns(graph, metrics, {
+                        profile: folderProfile as any,
+                        rules: folderRules
+                    });
+                    const owned = filterDashboardAntiPatternsByOwner(
+                        generated,
+                        uriStr => {
+                            if (isUnderRemovedRoot(uriStr)) return false;
+                            try {
+                                const owner = resolveWorkspaceRootForUri(vscode.Uri.parse(uriStr), liveFolders);
+                                return owner !== undefined && ResourceIdentity.areEqual(owner, folder.uri);
+                            } catch {
+                                return false;
+                            }
+                        },
+                        !includedProjectWide
+                    );
+                    if (!includedProjectWide && owned.some(p => (!p.affectedItems || p.affectedItems.length === 0) && (!p.affectedFiles || p.affectedFiles.length === 0))) {
+                        includedProjectWide = true;
+                    }
+                    scopedPatterns.push(...applySuppressionEngineToRecommendations(owned, folderSuppEngine));
+                }
+
+                // Preserve standalone/unowned documents outside any workspace folder (excluding removed roots)
+                const globalAntiPatternsCfg = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns');
+                if (globalAntiPatternsCfg.get<boolean>('enabled', true)) {
+                    const globalRules = resolveDashboardRules(configService, undefined);
+                    const globalProfile = vscode.workspace.getConfiguration('gherkinPowerTools').get<string>('profile', 'default');
+                    const generated = engine.generateAntiPatterns(graph, metrics, {
+                        profile: globalProfile as any,
+                        rules: globalRules
+                    });
+                    const unowned = filterDashboardAntiPatternsByOwner(
+                        generated,
+                        uriStr => {
+                            if (isUnderRemovedRoot(uriStr)) return false;
+                            try {
+                                return resolveWorkspaceRootForUri(vscode.Uri.parse(uriStr), liveFolders) === undefined;
+                            } catch {
+                                return false;
+                            }
+                        },
+                        !includedProjectWide
+                    );
+                    scopedPatterns.push(...unowned);
+                }
+
+                activeRecommendations = mergeCanonicalScopedRecommendations(scopedPatterns);
+            }
+
+            const finalLiveFolders = [...(vscode.workspace.workspaceFolders ?? [])];
             const history = new MetricsHistory(context);
-            const snapshots = history.addSnapshot(metrics);
-            const suppressionsUri = workspaceUri
-                ? vscode.Uri.joinPath(workspaceUri, '.gherkin-pt-suppressions.json').toString()
-                : undefined;
+            const snapshots = await history.addAggregateSnapshotAsync(
+                metrics,
+                finalLiveFolders.map(f => f.uri)
+            );
+            const suppressionsUri = suppressionsLinks.length === 1
+                ? suppressionsLinks[0].uri
+                : (finalLiveFolders.length === 1
+                    ? vscode.Uri.joinPath(finalLiveFolders[0].uri, '.gherkin-pt-suppressions.json').toString()
+                    : undefined);
 
-            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount, suppressionsUri };
+            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount, suppressionsUri, suppressionsLinks };
         });
 
         if (!isCurrentRequest()) {
             return;
         }
 
-        const version = context.extension?.packageJSON?.version || '1.8.9';
+        const version = context.extension?.packageJSON?.version || '1.9.0';
         const chartJsSrc = await resolveBundledChartJsUri(context.extensionUri, panel.webview);
         const cspSource = panel.webview.cspSource || '';
-        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource, suppressionsUri });
+        const workspaceSignature = getCurrentWorkspaceStateSignature();
+        const initialViewState = loadPersistedHealthDashboardState(context.workspaceState, workspaceSignature);
+        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, {
+            chartJsSrc,
+            cspSource,
+            suppressionsUri,
+            suppressionsLinks,
+            workspaceSignature,
+            initialViewState
+        });
 
         currentPanelMessageDisposable?.dispose();
         currentPanelMessageDisposable = panel.webview.onDidReceiveMessage(async message => {
             await handleHealthDashboardMessage(message, {
                 metrics,
                 symbolCache,
-                isPanelActive: isCurrentRequest
+                isPanelActive: isCurrentRequest,
+                saveViewState: async (expandedPanels, activeFilterType) => {
+                    const payload = buildPersistedHealthDashboardViewState(
+                        workspaceSignature,
+                        expandedPanels,
+                        activeFilterType
+                    );
+                    await savePersistedHealthDashboardState(context.workspaceState, payload);
+                }
             });
         });
     } catch (error) {
@@ -455,7 +740,15 @@ export async function showProjectHealthDashboard(
     }
 }
 
-export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache: SymbolCache): Promise<ProjectHealthMetrics> {
+export interface CalculateHealthMetricsOptions {
+    readonly pytestBddEditor?: PytestBddRoutingProvider;
+}
+
+export async function calculateHealthMetrics(
+    graph: WorkspaceGraph,
+    symbolCache: SymbolCache,
+    options?: CalculateHealthMetricsOptions
+): Promise<ProjectHealthMetrics> {
     const allNodes = graph.currentGeneration.getAllNodes();
     const features = allNodes.filter(n => n.type === 'Feature') as FeatureNode[];
     const scenarios = allNodes.filter(n => n.type === 'Scenario') as ScenarioNode[];
@@ -489,8 +782,58 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
     }));
     const largestFeatures = [...featureSizes].sort((a, b) => b.size - a.size).slice(0, 10);
 
-    const undefinedSteps = steps.filter(
+    // Optional framework-aware routing so pytest-bdd and ambiguous features are evaluated
+    // with their own scoped bindings/visibility/confidence rather than Behave's step index.
+    const pytestFeatureCanonUris = new Set<string>();
+    const ambiguousFeatureCanonUris = new Set<string>();
+    const pytestSnapshotsByRoot = new Map<string, PytestBddStaticSnapshotLike>();
+    const frameworkUncertainties: WorkspaceFrameworkUncertainty[] = [];
+    let behaveFeatureCount = 0;
+    let pytestBddFeatureCount = 0;
+    let ambiguousFeatureCount = 0;
+    let uncertainStepCount = 0;
+    let unboundFeatureCount = 0;
+    let dynamicBindingCount = 0;
+
+    const uniqueFeatureUris = Array.from(new Set(features.map(f => f.uri)));
+    if (options?.pytestBddEditor) {
+        for (const featUriStr of uniqueFeatureUris) {
+            const parsedUri = vscode.Uri.parse(featUriStr);
+            const canonUri = ResourceIdentity.getCanonicalUriString(parsedUri);
+            const routing = await options.pytestBddEditor.resolveRoutingForUri(parsedUri);
+            if (routing.decision === 'pytest-bdd') {
+                pytestBddFeatureCount++;
+                pytestFeatureCanonUris.add(canonUri);
+                pytestSnapshotsByRoot.set(routing.snapshot.projectRootCanonicalUri, routing.snapshot);
+            } else if (routing.decision === 'ambiguous') {
+                ambiguousFeatureCount++;
+                ambiguousFeatureCanonUris.add(canonUri);
+                frameworkUncertainties.push({
+                    kind: 'ambiguous_framework_ownership',
+                    uri: featUriStr,
+                    message:
+                        routing.remediation ||
+                        'Framework ownership is ambiguous between Behave and pytest-bdd.'
+                });
+            } else {
+                behaveFeatureCount++;
+            }
+        }
+    } else {
+        behaveFeatureCount = uniqueFeatureUris.length;
+    }
+
+    const isNonBehaveStepUri = (rawUri: string): boolean => {
+        if (pytestFeatureCanonUris.size === 0 && ambiguousFeatureCanonUris.size === 0) {
+            return false;
+        }
+        const canon = ResourceIdentity.getCanonicalUriString(rawUri);
+        return pytestFeatureCanonUris.has(canon) || ambiguousFeatureCanonUris.has(canon);
+    };
+
+    const undefinedSteps: StepNode[] = steps.filter(
         s =>
+            !isNonBehaveStepUri(s.uri) &&
             !s.definitionId &&
             !(s.ambiguousCandidates && s.ambiguousCandidates.length > 1) &&
             s.resolutionStatus !== 'ambiguous' &&
@@ -522,6 +865,145 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
 
     const analyzer = new StepAnalyzer(graph, symbolCache);
     const stepAnalysis = await analyzer.analyze();
+
+    // Filter out non-Behave features from Behave's ambiguous list before merging pytest-bdd analytics
+    if (pytestFeatureCanonUris.size > 0 || ambiguousFeatureCanonUris.size > 0) {
+        stepAnalysis.ambiguousSteps = stepAnalysis.ambiguousSteps.filter(a => !isNonBehaveStepUri(a.step.uri));
+    }
+
+    let frameworkSummary: WorkspaceFrameworkHealthSummary | undefined;
+    if (options?.pytestBddEditor && (pytestBddFeatureCount > 0 || ambiguousFeatureCount > 0)) {
+        const toSyntheticStepDefNode = (
+            uri: string,
+            line: number,
+            pattern: string,
+            parserKind: string
+        ): StepDefNode => ({
+            id: `pytest-stepdef:${uri}:${line}:${pattern}`,
+            type: 'StepDefinition',
+            uri,
+            line,
+            pattern,
+            pythonFile: uri,
+            usages: [],
+            matcherType: parserKind === 're' ? 're' : parserKind === 'cfparse' ? 'cfparse' : 'parse',
+            evaluable: true
+        });
+
+        for (const snapshot of pytestSnapshotsByRoot.values()) {
+            const analyzedFeatures: PytestBddAnalyzedFeatureInput[] = [];
+            for (const [featCanon, doc] of snapshot.featureAstByCanonicalUri.entries()) {
+                if (!pytestFeatureCanonUris.has(featCanon)) {
+                    continue;
+                }
+                const extracted = extractAnalyzedFeatureFromGherkinDocument(featCanon, doc);
+                if (extracted) {
+                    analyzedFeatures.push(extracted);
+                }
+            }
+            const ptHealth = analyzePytestBddProjectHealth({
+                projectRootCanonicalUri: snapshot.projectRootCanonicalUri,
+                bindingGraph: snapshot.bindingGraph,
+                visibilityIndex: snapshot.visibilityIndex,
+                fixtureIndex: snapshot.fixtureIndex,
+                features: analyzedFeatures
+            });
+
+            stepAnalysis.totalStepDefs += ptHealth.totalStepDefs;
+            uncertainStepCount += ptHealth.uncertainSteps.length;
+            unboundFeatureCount += ptHealth.unboundFeatureUris.length;
+            dynamicBindingCount += ptHealth.dynamicBindingCount;
+
+            for (const u of ptHealth.uncertainties) {
+                frameworkUncertainties.push(u);
+            }
+
+            for (const uStep of ptHealth.undefinedSteps) {
+                undefinedSteps.push({
+                    id: uStep.id,
+                    type: 'Step',
+                    uri: uStep.uri,
+                    line: uStep.line,
+                    keyword: uStep.keyword,
+                    text: uStep.text,
+                    parent: uStep.uri,
+                    resolutionStatus: 'undefined'
+                });
+            }
+
+            for (const amb of ptHealth.ambiguousSteps) {
+                const matchingDefs = amb.matchingDefs.map(d =>
+                    toSyntheticStepDefNode(
+                        d.sourceModuleCanonicalUri,
+                        d.compiled.decorator.decoratorRange.startLine,
+                        d.compiled.decorator.pattern,
+                        d.compiled.decorator.parserKind
+                    )
+                );
+                stepAnalysis.ambiguousSteps.push({
+                    step: {
+                        id: amb.step.id,
+                        type: 'Step',
+                        uri: amb.step.uri,
+                        line: amb.step.line,
+                        keyword: amb.step.keyword,
+                        text: amb.step.text,
+                        parent: amb.step.uri,
+                        resolutionStatus: 'ambiguous'
+                    },
+                    matchingDefs
+                });
+            }
+
+            for (const dup of ptHealth.duplicatedStepDefs) {
+                const firstKind = dup.stepDefs[0]?.compiled.decorator.parserKind ?? 'parse';
+                stepAnalysis.duplicatedSteps.push({
+                    pattern: dup.pattern,
+                    matcherType: firstKind === 're' ? 're' : firstKind === 'cfparse' ? 'cfparse' : 'parse',
+                    stepDefs: dup.stepDefs.map(d =>
+                        toSyntheticStepDefNode(
+                            d.sourceModuleCanonicalUri,
+                            d.compiled.decorator.decoratorRange.startLine,
+                            d.compiled.decorator.pattern,
+                            d.compiled.decorator.parserKind
+                        )
+                    )
+                });
+            }
+
+            for (const unused of ptHealth.unusedStepDefs) {
+                stepAnalysis.unusedSteps.push({
+                    stepDef: toSyntheticStepDefNode(
+                        unused.sourceModuleCanonicalUri,
+                        unused.compiled.decorator.decoratorRange.startLine,
+                        unused.compiled.decorator.pattern,
+                        unused.compiled.decorator.parserKind
+                    )
+                });
+            }
+        }
+
+        const frameworksDetected: ('behave' | 'pytest-bdd')[] = [];
+        if (behaveFeatureCount > 0) {
+            frameworksDetected.push('behave');
+        }
+        if (pytestBddFeatureCount > 0) {
+            frameworksDetected.push('pytest-bdd');
+        }
+        frameworkSummary = Object.freeze({
+            frameworksDetected: Object.freeze(frameworksDetected),
+            featureCountsByFramework: Object.freeze({
+                behave: behaveFeatureCount,
+                pytestBdd: pytestBddFeatureCount,
+                ambiguous: ambiguousFeatureCount
+            }),
+            staticCompleteness: frameworkUncertainties.length > 0 ? 'partial' : 'complete',
+            uncertainStepCount,
+            unboundFeatureCount,
+            dynamicBindingCount,
+            uncertainties: Object.freeze(frameworkUncertainties)
+        });
+    }
 
     // Scoring Algorithms
     // 1. Complexity (0 to 100, where 0 is perfect simple code, 100 is extreme spaghetti)
@@ -559,6 +1041,7 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
         tagFrequencies,
         stepAnalysis,
         parseErrors,
+        ...(frameworkSummary ? { frameworkSummary } : {}),
         scores: {
             complexity: finalComplexity,
             maintainability: finalMaintainability,
@@ -613,6 +1096,8 @@ export interface DashboardRenderOptions {
     nonce?: string;
     workspaceSignature?: string;
     suppressionsUri?: string;
+    suppressionsLinks?: readonly DashboardSuppressionLink[];
+    initialViewState?: PersistedHealthDashboardViewState;
 }
 
 export function getDashboardHtml(
@@ -693,6 +1178,104 @@ export function getDashboardHtml(
         }
         return [{ uri: f, basename: SourceLocationPresenter.formatShort(parsed) }];
     }).sort((a, b) => a.basename.localeCompare(b.basename));
+
+    // Compact, deduplicated logical index for client-side filtering & bounded DOM pagination.
+    // Keeps totals and search strictly independent of the rendered DOM window without embedding
+    // full raw ProjectHealthMetrics or AntiPattern blobs.
+    const MAX_INDEXED_ITEMS_PER_REC = 5000;
+    const recUriTable: string[] = [];
+    const recBasenameTable: string[] = [];
+    const recUriIndexMap = new Map<string, number>();
+    const internRecUri = (rawUri: string): number => {
+        const existing = recUriIndexMap.get(rawUri);
+        if (existing !== undefined) return existing;
+        const safeUri = isAllowedOpenFileUri(rawUri) ? rawUri : '';
+        const basename = rawUri.split('/').pop() || rawUri;
+        const idx = recUriTable.length;
+        recUriTable.push(safeUri);
+        recBasenameTable.push(basename);
+        recUriIndexMap.set(rawUri, idx);
+        return idx;
+    };
+
+    const recLogicalEntries = recommendations.map((rec, recIdx) => {
+        const type = rec.title.includes(':') ? rec.title.split(':')[0].trim() : rec.title;
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            const grouped = new Map<string, typeof rec.affectedItems>();
+            for (const item of rec.affectedItems) {
+                let bucket = grouped.get(item.uri);
+                if (!bucket) {
+                    bucket = [];
+                    grouped.set(item.uri, bucket);
+                }
+                bucket.push(item);
+            }
+            let remainingBudget = MAX_INDEXED_ITEMS_PER_REC;
+            const groups: Array<[number, number, Array<unknown[]>]> = [];
+            for (const [uri, items] of grouped.entries()) {
+                const uriIdx = internRecUri(uri);
+                const sliceCount = Math.min(items.length, remainingBudget);
+                remainingBudget -= sliceCount;
+                const compactItems: Array<unknown[]> = [];
+                for (let j = 0; j < sliceCount; j++) {
+                    const item = items[j];
+                    const itemLine = sanitizeNonNegativeInt(item.line, 0);
+                    const hasDesc = Boolean(item.description);
+                    const hasSubs = Boolean(item.subItems && item.subItems.length > 0);
+                    if (!hasDesc && !hasSubs) {
+                        compactItems.push([itemLine, item.label]);
+                    } else {
+                        const compactSubs = hasSubs
+                            ? item.subItems!.map(sub => [
+                                sanitizeNonNegativeInt(sub.line, 0),
+                                sub.label,
+                                internRecUri(String(sub.uri ?? ''))
+                            ])
+                            : undefined;
+                        compactItems.push(
+                            compactSubs
+                                ? [itemLine, item.label, item.description || '', compactSubs]
+                                : [itemLine, item.label, item.description || '']
+                        );
+                    }
+                }
+                groups.push([uriIdx, items.length, compactItems]);
+            }
+            return {
+                i: recIdx,
+                id: rec.id,
+                t: type,
+                af: rec.id === 'undefined-steps' ? 1 : 0,
+                m: 'items',
+                tc: rec.affectedItems.length,
+                g: groups
+            };
+        }
+        if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            return {
+                i: recIdx,
+                id: rec.id,
+                t: type,
+                af: 0,
+                m: 'files',
+                tc: rec.affectedFiles.length,
+                f: rec.affectedFiles.map(internRecUri)
+            };
+        }
+        return {
+            i: recIdx,
+            id: rec.id,
+            t: type,
+            af: 0,
+            m: 'card',
+            tc: 1
+        };
+    });
+    const logicalRecIndexPayload = {
+        u: recUriTable,
+        b: recBasenameTable,
+        r: recLogicalEntries
+    };
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -1102,7 +1685,8 @@ export function getDashboardHtml(
             animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.25s;
         }
 
-        .rec-card {
+        .rec-card,
+        .rec-clean-state {
             padding: 24px;
             display: flex;
             flex-direction: column;
@@ -1110,6 +1694,11 @@ export function getDashboardHtml(
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-lg);
             min-width: 0;
+        }
+        .rec-clean-state {
+            text-align: center;
+            grid-column: 1 / -1;
+            padding: 40px;
         }
         .rec-header {
             display: flex;
@@ -1219,13 +1808,15 @@ export function getDashboardHtml(
             padding: 0 20px;
             max-height: 0;
             overflow: hidden;
-            transition: max-height 0.3s ease, padding 0.3s ease, opacity 0.3s ease;
+            visibility: hidden;
+            transition: max-height 0.3s ease, padding 0.3s ease, opacity 0.3s ease, visibility 0.3s ease;
             opacity: 0;
         }
         .metric-panel.expanded .metric-body {
             max-height: 500px;
             padding: 12px 20px 20px 20px;
             opacity: 1;
+            visibility: visible;
             overflow-y: auto;
         }
 
@@ -1257,7 +1848,7 @@ export function getDashboardHtml(
         .leaderboard-item-btn:last-child { border-bottom: none; }
         .leaderboard-rank {
             font-size: 0.9rem; font-weight: 600; width: 24px; height: 24px;
-            background: rgba(128,128,128,0.08); border-radius: 6px;
+            background: var(--gpt-btn2-bg); border-radius: 6px;
             display: flex; align-items: center; justify-content: center;
             color: var(--text-secondary);
         }
@@ -1335,7 +1926,7 @@ export function getDashboardHtml(
         .file-link:hover { text-decoration: underline; }
 
         details {
-            background: rgba(128, 128, 128, 0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-md);
             padding: 10px 14px;
@@ -1351,7 +1942,7 @@ export function getDashboardHtml(
             margin-top: 4px;
             font-size: 12px;
             font-family: var(--vscode-editor-font-family);
-            background: rgba(128,128,128,0.06);
+            background: var(--gpt-code-bg);
             padding: 4px 8px;
             border-radius: 6px;
             display: inline-block;
@@ -1366,7 +1957,7 @@ export function getDashboardHtml(
 
         .overview-stats { margin-top: 12px; animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.35s; }
         .stat-pill {
-            background: rgba(128,128,128,0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             padding: 8px 16px;
             border-radius: 20px;
@@ -1376,6 +1967,49 @@ export function getDashboardHtml(
             margin-bottom: 8px;
         }
         .stat-pill strong { color: var(--text-primary); font-weight: 600; opacity: 0.9; }
+
+        .trends-chart-card {
+            padding: 32px;
+            margin-bottom: 60px;
+        }
+        .trends-chart-wrap {
+            position: relative;
+            width: 100%;
+            height: 250px;
+        }
+        .antipatterns-subtitle {
+            color: var(--vscode-descriptionForeground);
+            margin-bottom: 16px;
+            animation: fadeInUp 0.6s ease-out backwards 0.4s;
+        }
+        .antipatterns-badge-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 24px;
+            animation: fadeInUp 0.6s ease-out backwards 0.45s;
+        }
+        .anti-pattern-badge {
+            cursor: pointer;
+            color: inherit;
+            font-family: inherit;
+            background: var(--gpt-btn2-bg);
+            border: 1px solid var(--glass-border);
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 0.9em;
+            font-weight: 600;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: background 0.2s, border-color 0.2s, color 0.2s;
+        }
+        .anti-pattern-badge[aria-pressed="true"] {
+            background: var(--vscode-button-background);
+            color: var(--vscode-button-foreground);
+            border-color: var(--vscode-focusBorder, var(--vscode-contrastBorder, currentColor));
+            box-shadow: 0 0 0 2px var(--vscode-focusBorder);
+        }
 
         .load-more-btn {
             background: none; border: none;
@@ -1405,13 +2039,36 @@ export function getDashboardHtml(
         body.vscode-high-contrast .spotlight-search,
         body.vscode-high-contrast-light .spotlight-search,
         body.vscode-high-contrast .refresh-btn,
-        body.vscode-high-contrast-light .refresh-btn {
+        body.vscode-high-contrast-light .refresh-btn,
+        body.vscode-high-contrast .header .badge,
+        body.vscode-high-contrast-light .header .badge,
+        body.vscode-high-contrast .badge-suppressed,
+        body.vscode-high-contrast-light .badge-suppressed,
+        body.vscode-high-contrast .anti-pattern-badge,
+        body.vscode-high-contrast-light .anti-pattern-badge {
             border-color: var(--vscode-contrastBorder, currentColor);
             box-shadow: none;
+        }
+        body.vscode-high-contrast .anti-pattern-badge[aria-pressed="true"],
+        body.vscode-high-contrast-light .anti-pattern-badge[aria-pressed="true"] {
+            border-width: 2px;
+            border-color: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder, currentColor));
+        }
+        @media (forced-colors: active) {
+            .anti-pattern-badge {
+                border: 1px solid ButtonText;
+            }
+            .anti-pattern-badge[aria-pressed="true"] {
+                border: 2px solid Highlight;
+            }
         }
 
         /* Narrow-panel responsive layout */
         @media (max-width: 720px) {
+            .trends-chart-card {
+                padding: 16px;
+                margin-bottom: 36px;
+            }
             body {
                 padding: 24px 16px;
             }
@@ -1466,10 +2123,10 @@ export function getDashboardHtml(
         const vscode = acquireVsCodeApi();
         const DASHBOARD_STATE_VERSION = 1;
         const DASHBOARD_WORKSPACE_SIGNATURE = ${safeJsonForInlineScript(workspaceSignature)};
+        const DASHBOARD_INITIAL_PERSISTED_STATE = ${safeJsonForInlineScript(options?.initialViewState ?? null)};
 
         function persistDashboardViewState() {
             try {
-                if (!vscode || typeof vscode.setState !== 'function') return;
                 const expandedPanels = [];
                 document.querySelectorAll('.metric-header[aria-controls]').forEach(btn => {
                     if (btn.getAttribute('aria-expanded') === 'true') {
@@ -1482,12 +2139,22 @@ export function getDashboardHtml(
                 if (pressedBadge) {
                     activeFilterType = pressedBadge.getAttribute('data-type') || '';
                 }
-                vscode.setState({
-                    version: DASHBOARD_STATE_VERSION,
-                    workspaceSignature: DASHBOARD_WORKSPACE_SIGNATURE,
-                    expandedPanels,
-                    activeFilterType
-                });
+                if (vscode && typeof vscode.setState === 'function') {
+                    vscode.setState({
+                        version: DASHBOARD_STATE_VERSION,
+                        workspaceSignature: DASHBOARD_WORKSPACE_SIGNATURE,
+                        expandedPanels,
+                        activeFilterType
+                    });
+                }
+                if (vscode && typeof vscode.postMessage === 'function') {
+                    vscode.postMessage({
+                        protocolVersion: ${HEALTH_DASHBOARD_PROTOCOL_VERSION},
+                        command: 'saveViewState',
+                        expandedPanels,
+                        activeFilterType
+                    });
+                }
             } catch {
                 // Non-fatal state persistence
             }
@@ -1495,12 +2162,17 @@ export function getDashboardHtml(
 
         function restoreDashboardViewState() {
             try {
-                if (!vscode || typeof vscode.getState !== 'function') return;
-                const saved = vscode.getState();
+                let saved = undefined;
+                if (vscode && typeof vscode.getState === 'function') {
+                    saved = vscode.getState();
+                }
                 if (!saved || typeof saved !== 'object' || saved.version !== DASHBOARD_STATE_VERSION || saved.workspaceSignature !== DASHBOARD_WORKSPACE_SIGNATURE) {
-                    if (typeof vscode.setState === 'function') {
+                    if (saved !== undefined && vscode && typeof vscode.setState === 'function') {
                         vscode.setState(undefined);
                     }
+                    saved = DASHBOARD_INITIAL_PERSISTED_STATE;
+                }
+                if (!saved || typeof saved !== 'object' || saved.version !== DASHBOARD_STATE_VERSION || saved.workspaceSignature !== DASHBOARD_WORKSPACE_SIGNATURE) {
                     return;
                 }
                 if (Array.isArray(saved.expandedPanels)) {
@@ -1553,18 +2225,12 @@ export function getDashboardHtml(
             }
         }
 
-        // Auto-scroll details elements when they open (honoring prefers-reduced-motion)
-        document.querySelectorAll('details').forEach(detail => {
-            detail.addEventListener('toggle', (e) => {
-                if (detail.open) {
-                    setTimeout(() => {
-                        detail.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
-                    }, 50);
-                }
-            });
-        });
-
         const DASHBOARD_PROTOCOL_VERSION = ${HEALTH_DASHBOARD_PROTOCOL_VERSION};
+        const DASHBOARD_RECOMMENDATION_COUNT = ${recommendations.length};
+        const recIndex = ${safeJsonForInlineScript(logicalRecIndexPayload)};
+        const FILE_PAGE_STEP = 10;
+        const ITEM_PAGE_STEP = 10;
+        const cardPagingState = {};
         function isSafeDashboardUri(rawUri) {
             if (typeof rawUri !== 'string') return false;
             const trimmed = rawUri.trim();
@@ -1592,6 +2258,340 @@ export function getDashboardHtml(
             const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : undefined;
             postDashboardMessage({ command: 'autoFix', ruleId, uri, line: safeLine });
         }
+        function createSafeFileLinkElement(uri, line, label) {
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            if (uri && isSafeDashboardUri(uri)) {
+                const a = document.createElement('a');
+                a.className = 'file-link';
+                a.setAttribute('href', '#');
+                a.setAttribute('data-action', 'open-file');
+                a.setAttribute('data-uri', uri);
+                a.setAttribute('data-line', String(safeLine));
+                a.textContent = label;
+                return a;
+            }
+            const span = document.createElement('span');
+            span.className = 'file-link';
+            span.textContent = label;
+            return span;
+        }
+
+        function createOpenFileIconElement(uri, line, opacity) {
+            if (!uri || !isSafeDashboardUri(uri)) return null;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            const a = document.createElement('a');
+            a.setAttribute('href', '#');
+            a.setAttribute('data-action', 'open-file');
+            a.setAttribute('data-uri', uri);
+            a.setAttribute('data-line', String(safeLine));
+            a.setAttribute('title', 'Open file');
+            a.setAttribute('aria-label', 'Open file at line ' + safeLine);
+            a.style.opacity = opacity || '0.7';
+            a.style.textDecoration = 'none';
+            a.style.paddingLeft = '10px';
+            a.style.fontSize = '1.1em';
+            const icon = document.createElement('span');
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = '↗';
+            a.appendChild(icon);
+            return a;
+        }
+
+        function createAutoFixIconElement(ruleId, uri, line) {
+            if (!uri || !isSafeDashboardUri(uri)) return null;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            const a = document.createElement('a');
+            a.setAttribute('href', '#');
+            a.setAttribute('data-action', 'auto-fix');
+            a.setAttribute('data-rule-id', ruleId);
+            a.setAttribute('data-uri', uri);
+            a.setAttribute('data-line', String(safeLine));
+            a.setAttribute('title', 'Fix this step automatically');
+            a.setAttribute('aria-label', 'Fix step automatically at line ' + safeLine);
+            a.style.opacity = '0.8';
+            a.style.textDecoration = 'none';
+            a.style.paddingLeft = '10px';
+            a.style.fontSize = '1.25em';
+            const icon = document.createElement('span');
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = '🛠️';
+            a.appendChild(icon);
+            return a;
+        }
+
+        function formatWindowStatusText(totalItems, matchedItems, displayedFiles, totalFiles, isFiltered) {
+            const fileNoun = totalFiles === 1 ? 'file' : 'files';
+            const remainingFiles = Math.max(0, totalFiles - displayedFiles);
+            const suffix = remainingFiles > 0 ? (' (' + remainingFiles + ' more files not shown)') : '';
+            if (isFiltered) {
+                return matchedItems + ' matched of ' + totalItems + ' total | Showing ' + displayedFiles + ' of ' + totalFiles + ' matching ' + fileNoun + suffix;
+            }
+            return totalItems + ' total | Showing ' + displayedFiles + ' of ' + totalFiles + ' ' + fileNoun + suffix;
+        }
+
+        function renderCardItemsWindow(card, model, state, isFiltered) {
+            const container = card.querySelector('[data-items-list="true"]');
+            if (!container) return;
+
+            card.querySelectorAll('[data-static-truncation="true"]').forEach(el => {
+                el.style.display = 'none';
+            });
+
+            const groups = state.matchedGroups || [];
+            const visibleFiles = Math.min(groups.length, state.visibleFiles);
+            container.textContent = '';
+            container.setAttribute('data-visible', String(visibleFiles));
+
+            for (let i = 0; i < visibleFiles; i++) {
+                const group = groups[i];
+                const fileBox = document.createElement('div');
+                fileBox.className = 'filterable-item is-match';
+                fileBox.setAttribute('data-file', group.uri);
+                fileBox.style.marginBottom = '12px';
+                fileBox.style.background = 'rgba(128,128,128,0.04)';
+                fileBox.style.border = '1px solid var(--glass-border)';
+                fileBox.style.borderRadius = '8px';
+                fileBox.style.padding = '12px';
+
+                const headerRow = document.createElement('div');
+                headerRow.style.fontWeight = '600';
+                headerRow.style.marginBottom = '8px';
+                headerRow.style.display = 'flex';
+                headerRow.style.alignItems = 'center';
+                headerRow.style.justifyContent = 'space-between';
+
+                const leftWrap = document.createElement('div');
+                const folderIcon = document.createElement('span');
+                folderIcon.style.opacity = '0.8';
+                folderIcon.style.marginRight = '6px';
+                folderIcon.textContent = '📁';
+                leftWrap.appendChild(folderIcon);
+                leftWrap.appendChild(createSafeFileLinkElement(group.uri, 0, group.basename));
+
+                const countBadge = document.createElement('span');
+                countBadge.className = 'badge';
+                countBadge.textContent = group.matchedCount + ' ' + (group.matchedCount === 1 ? 'item' : 'items');
+
+                headerRow.appendChild(leftWrap);
+                headerRow.appendChild(countBadge);
+                fileBox.appendChild(headerRow);
+
+                const innerContainer = document.createElement('div');
+                innerContainer.className = 'inner-items-container';
+                const desiredInner = state.visibleItemsByUri[group.uri] || ITEM_PAGE_STEP;
+                const visibleInner = Math.min(group.items.length, desiredInner);
+                innerContainer.setAttribute('data-visible', String(visibleInner));
+                innerContainer.style.paddingLeft = '6px';
+                innerContainer.style.display = 'flex';
+                innerContainer.style.flexDirection = 'column';
+                innerContainer.style.gap = '4px';
+
+                for (let j = 0; j < visibleInner; j++) {
+                    const rawItem = group.items[j];
+                    const itemLine = typeof rawItem[0] === 'number' ? rawItem[0] : 0;
+                    const itemLabel = typeof rawItem[1] === 'string' ? rawItem[1] : '';
+                    const itemDesc = typeof rawItem[2] === 'string' ? rawItem[2] : '';
+                    const subItems = Array.isArray(rawItem[3]) ? rawItem[3] : [];
+
+                    const row = document.createElement('div');
+                    row.className = 'inner-item';
+                    row.style.display = 'flex';
+                    row.style.gap = '8px';
+                    row.style.fontSize = '0.92em';
+                    row.style.alignItems = 'flex-start';
+
+                    const lineSpan = document.createElement('span');
+                    lineSpan.style.fontVariantNumeric = 'tabular-nums';
+                    lineSpan.style.minWidth = '34px';
+                    lineSpan.style.flexShrink = '0';
+                    lineSpan.appendChild(createSafeFileLinkElement(group.uri, itemLine, 'L' + itemLine));
+                    row.appendChild(lineSpan);
+
+                    const bodySpan = document.createElement('span');
+                    bodySpan.style.flexGrow = '1';
+                    bodySpan.style.fontFamily = 'var(--vscode-editor-font-family)';
+                    bodySpan.textContent = itemLabel;
+
+                    if (itemDesc || subItems.length > 0) {
+                        const descBox = document.createElement('div');
+                        descBox.style.fontSize = '0.9em';
+                        descBox.style.opacity = '0.8';
+                        descBox.style.marginTop = '6px';
+                        descBox.style.marginBottom = '4px';
+                        descBox.style.paddingLeft = '8px';
+                        descBox.style.borderLeft = '2px solid var(--vscode-focusBorder)';
+                        descBox.style.lineHeight = '1.4';
+                        if (itemDesc) {
+                            const descLines = itemDesc.split('\\n');
+                            descLines.forEach((dl, dlIdx) => {
+                                if (dlIdx > 0) {
+                                    descBox.appendChild(document.createElement('br'));
+                                }
+                                const txt = document.createElement('span');
+                                txt.textContent = dl;
+                                descBox.appendChild(txt);
+                            });
+                        }
+                        if (subItems.length > 0) {
+                            const subList = document.createElement('div');
+                            subList.style.marginTop = '6px';
+                            subList.style.display = 'flex';
+                            subList.style.flexDirection = 'column';
+                            subList.style.gap = '4px';
+                            subItems.forEach(sub => {
+                                const subLine = typeof sub[0] === 'number' ? sub[0] : 0;
+                                const subLabel = typeof sub[1] === 'string' ? sub[1] : '';
+                                const subUriIdx = typeof sub[2] === 'number' ? sub[2] : -1;
+                                const subUri = subUriIdx >= 0 ? (recIndex.u[subUriIdx] || '') : '';
+                                const subBase = subUriIdx >= 0 ? (recIndex.b[subUriIdx] || '') : '';
+
+                                const subRow = document.createElement('div');
+                                subRow.style.display = 'flex';
+                                subRow.style.gap = '8px';
+                                subRow.style.fontSize = '1em';
+                                subRow.style.alignItems = 'center';
+                                subRow.style.width = '100%';
+
+                                const subLineEl = document.createElement('span');
+                                subLineEl.style.color = 'var(--vscode-descriptionForeground)';
+                                subLineEl.style.fontVariantNumeric = 'tabular-nums';
+                                subLineEl.style.opacity = '0.8';
+                                subLineEl.style.minWidth = '30px';
+                                subLineEl.textContent = 'L' + subLine;
+                                subRow.appendChild(subLineEl);
+
+                                const subLabelEl = document.createElement('span');
+                                subLabelEl.style.flexGrow = '1';
+                                subLabelEl.style.fontFamily = 'var(--vscode-editor-font-family)';
+                                subLabelEl.textContent = subBase ? (subLabel + ' (' + subBase + ')') : subLabel;
+                                subRow.appendChild(subLabelEl);
+
+                                const subOpen = createOpenFileIconElement(subUri, subLine, '0.5');
+                                if (subOpen) subRow.appendChild(subOpen);
+                                subList.appendChild(subRow);
+                            });
+                            descBox.appendChild(subList);
+                        }
+                        bodySpan.appendChild(descBox);
+                    }
+                    row.appendChild(bodySpan);
+
+                    if (model.af) {
+                        const fixIcon = createAutoFixIconElement(model.id, group.uri, itemLine);
+                        if (fixIcon) row.appendChild(fixIcon);
+                    }
+                    const openIcon = createOpenFileIconElement(group.uri, itemLine, '0.7');
+                    if (openIcon) row.appendChild(openIcon);
+                    innerContainer.appendChild(row);
+                }
+
+                fileBox.appendChild(innerContainer);
+
+                const remainingInner = group.items.length - visibleInner;
+                if (remainingInner > 0) {
+                    const moreInnerBtn = document.createElement('button');
+                    moreInnerBtn.className = 'load-more-inner-btn';
+                    moreInnerBtn.setAttribute('type', 'button');
+                    moreInnerBtn.setAttribute('data-action', 'show-more-inner');
+                    moreInnerBtn.setAttribute('data-rec-index', String(model.i));
+                    moreInnerBtn.setAttribute('data-file', group.uri);
+                    moreInnerBtn.style.marginTop = '8px';
+                    moreInnerBtn.style.marginLeft = '28px';
+                    moreInnerBtn.style.background = 'transparent';
+                    moreInnerBtn.style.border = '1px solid var(--glass-border)';
+                    moreInnerBtn.style.color = 'var(--vscode-textLink-foreground)';
+                    moreInnerBtn.style.cursor = 'pointer';
+                    moreInnerBtn.style.padding = '4px 10px';
+                    moreInnerBtn.style.borderRadius = '12px';
+                    moreInnerBtn.style.fontSize = '0.85em';
+                    moreInnerBtn.style.fontWeight = '500';
+                    moreInnerBtn.textContent = 'Show more (' + remainingInner + ' remaining)';
+                    fileBox.appendChild(moreInnerBtn);
+                }
+
+                const unindexedInner = Math.max(0, group.matchedCount - group.items.length);
+                if (unindexedInner > 0) {
+                    const note = document.createElement('div');
+                    note.style.marginTop = '8px';
+                    note.style.marginLeft = '28px';
+                    note.style.fontSize = '0.85em';
+                    note.style.opacity = '0.7';
+                    note.style.fontStyle = 'italic';
+                    note.textContent = '...and ' + unindexedInner + ' more items not shown';
+                    fileBox.appendChild(note);
+                }
+
+                container.appendChild(fileBox);
+            }
+
+            const loadMoreBtn = card.querySelector('.load-more-btn');
+            if (loadMoreBtn) {
+                const remainingFiles = groups.length - visibleFiles;
+                if (remainingFiles > 0) {
+                    loadMoreBtn.textContent = 'Show more (' + remainingFiles + ' files remaining)';
+                    loadMoreBtn.style.display = '';
+                } else {
+                    loadMoreBtn.style.display = 'none';
+                }
+            }
+
+            const statusEl = card.querySelector('.rec-window-status');
+            if (statusEl) {
+                statusEl.textContent = formatWindowStatusText(
+                    model.tc,
+                    state.matchedItemTotal,
+                    visibleFiles,
+                    groups.length,
+                    isFiltered
+                );
+            }
+        }
+
+        function renderCardFilesWindow(card, model, state, isFiltered) {
+            const container = card.querySelector('[data-files-list="true"]');
+            if (!container) return;
+
+            card.querySelectorAll('[data-static-truncation="true"]').forEach(el => {
+                el.style.display = 'none';
+            });
+
+            const files = state.matchedFiles || [];
+            const visibleFiles = Math.min(files.length, state.visibleFiles);
+            container.textContent = '';
+            container.setAttribute('data-visible', String(visibleFiles));
+
+            for (let i = 0; i < visibleFiles; i++) {
+                const f = files[i];
+                const li = document.createElement('li');
+                li.className = 'filterable-item is-match';
+                li.setAttribute('data-file', f.uri);
+                li.appendChild(createSafeFileLinkElement(f.uri, 0, f.basename));
+                container.appendChild(li);
+            }
+
+            const loadMoreBtn = card.querySelector('.load-more-btn');
+            if (loadMoreBtn) {
+                const remainingFiles = files.length - visibleFiles;
+                if (remainingFiles > 0) {
+                    loadMoreBtn.textContent = 'Show more (' + remainingFiles + ' remaining)';
+                    loadMoreBtn.style.display = '';
+                } else {
+                    loadMoreBtn.style.display = 'none';
+                }
+            }
+
+            const statusEl = card.querySelector('.rec-window-status');
+            if (statusEl) {
+                statusEl.textContent = formatWindowStatusText(
+                    model.tc,
+                    state.matchedItemTotal,
+                    visibleFiles,
+                    files.length,
+                    isFiltered
+                );
+            }
+        }
+
         function applyFilters() {
             const searchInput = document.getElementById('search-input');
             const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
@@ -1599,31 +2599,11 @@ export function getDashboardHtml(
             const uri = featureFilter ? featureFilter.value : '';
             const clearSearchBtn = document.getElementById('search-clear-btn');
             const clearAllBtn = document.getElementById('clear-all-filters-btn');
+            const isAnyFilterActive = query.length > 0 || uri.length > 0;
             if (clearSearchBtn) { clearSearchBtn.style.display = query.length > 0 ? 'inline-flex' : 'none'; }
-            if (clearAllBtn) { clearAllBtn.style.display = (query.length > 0 || uri.length > 0) ? 'inline-flex' : 'none'; }
+            if (clearAllBtn) { clearAllBtn.style.display = isAnyFilterActive ? 'inline-flex' : 'none'; }
 
-            const cards = document.querySelectorAll('.rec-card');
-
-            if (query.length > 0) {
-                document.querySelectorAll('.inner-item').forEach(el => el.style.display = 'flex');
-                document.querySelectorAll('.load-more-inner-btn').forEach(el => el.style.display = 'none');
-            } else {
-                document.querySelectorAll('.inner-items-container').forEach(container => {
-                    const innerItems = Array.from(container.querySelectorAll('.inner-item'));
-                    const limit = parseInt(container.getAttribute('data-visible') || '10', 10);
-                    innerItems.forEach((el, idx) => { el.style.display = idx < limit ? 'flex' : 'none'; });
-                    const moreBtn = container.nextElementSibling;
-                    if (moreBtn && moreBtn.classList.contains('load-more-inner-btn')) {
-                        const hidden = innerItems.length - limit;
-                        if (hidden > 0) {
-                            moreBtn.textContent = 'Show more (' + hidden + ' hidden)';
-                            moreBtn.style.display = '';
-                        } else {
-                            moreBtn.style.display = 'none';
-                        }
-                    }
-                });
-            }
+            const cards = document.querySelectorAll('.rec-card[data-rec-card="true"]');
 
             let isTagSearch = query.startsWith('@');
             let tagFiles = [];
@@ -1637,127 +2617,185 @@ export function getDashboardHtml(
                         tagFiles.push(...t.files.map(f => f.toLowerCase()));
                     });
                 }
-                renderTopTags(null);
-            } else {
-                renderTopTags(null);
             }
+            renderTopTags(null);
 
+            const filterKey = query + '\\0' + uri;
             const typeCounts = {};
             let visibleCardCount = 0;
 
             cards.forEach(card => {
-                const title = card.querySelector('.rec-title').textContent.toLowerCase();
-                const explanation = card.querySelector('.rec-explanation').textContent.toLowerCase();
+                const titleEl = card.querySelector('.rec-title');
+                const explanationEl = card.querySelector('.rec-explanation');
+                const title = titleEl && typeof titleEl.textContent === 'string' ? titleEl.textContent.toLowerCase() : '';
+                const explanation = explanationEl && typeof explanationEl.textContent === 'string' ? explanationEl.textContent.toLowerCase() : '';
                 const cardSearchMatches = !isTagSearch && (title.includes(query) || explanation.includes(query));
 
-                let hasVisibleItems = false;
-                let totalCardItems = 0;
-                const containers = card.querySelectorAll('[data-visible]');
+                const recIdxAttr = card.getAttribute('data-rec-index');
+                const recIdx = recIdxAttr !== null ? parseInt(recIdxAttr, 10) : -1;
+                const model = recIndex && Array.isArray(recIndex.r) && recIdx >= 0 ? recIndex.r[recIdx] : null;
 
-                if (containers.length > 0) {
-                    containers.forEach(container => {
-                        if (container.classList.contains('inner-items-container')) { return; }
-                        const items = Array.from(container.querySelectorAll('.filterable-item'));
-                        let matchCount = 0;
-                        let itemTotal = 0;
+                let logicalMatchedItems = 0;
 
-                        items.forEach(item => {
-                            const fileAttr = item.getAttribute('data-file');
-                            const itemText = item.textContent.toLowerCase();
+                if (model && model.m === 'items' && Array.isArray(model.g)) {
+                    const matchedGroups = [];
+                    for (let gi = 0; gi < model.g.length; gi++) {
+                        const grp = model.g[gi];
+                        const uriIdx = grp[0];
+                        const fileTotalCount = grp[1];
+                        const items = grp[2] || [];
+                        const fileUri = recIndex.u[uriIdx] || '';
+                        const fileBase = recIndex.b[uriIdx] || '';
+                        const fileUriLower = fileUri.toLowerCase();
+                        const fileBaseLower = fileBase.toLowerCase();
 
-                            let searchMatches = false;
-                            if (isTagSearch) {
-                                if (fileAttr) {
-                                    searchMatches = tagFiles.some(tf => fileAttr.toLowerCase().includes(tf));
-                                }
-                            } else {
-                                searchMatches = query.length === 0 || cardSearchMatches || itemText.includes(query) || (fileAttr && fileAttr.toLowerCase().includes(query));
+                        const uriMatches = !uri || (fileUri === uri);
+                        if (!uriMatches) continue;
+
+                        if (isTagSearch) {
+                            const tagMatches = fileUriLower.length > 0 && tagFiles.some(tf => fileUriLower.includes(tf));
+                            if (tagMatches) {
+                                matchedGroups.push({
+                                    uri: fileUri,
+                                    basename: fileBase,
+                                    matchedCount: fileTotalCount,
+                                    items
+                                });
+                                logicalMatchedItems += fileTotalCount;
                             }
-
-                            const uriMatches = !uri || (fileAttr === uri);
-
-                            if (searchMatches && uriMatches) {
-                                if (matchCount < 10) {
-                                    item.style.display = '';
-                                } else {
-                                    item.style.display = 'none';
+                        } else if (query.length === 0 || cardSearchMatches || fileUriLower.includes(query) || fileBaseLower.includes(query)) {
+                            matchedGroups.push({
+                                uri: fileUri,
+                                basename: fileBase,
+                                matchedCount: fileTotalCount,
+                                items
+                            });
+                            logicalMatchedItems += fileTotalCount;
+                        } else {
+                            const matchedItems = [];
+                            for (let ii = 0; ii < items.length; ii++) {
+                                const it = items[ii];
+                                const labelLower = typeof it[1] === 'string' ? it[1].toLowerCase() : '';
+                                const descLower = typeof it[2] === 'string' ? it[2].toLowerCase() : '';
+                                let itemMatch = labelLower.includes(query) || descLower.includes(query);
+                                if (!itemMatch && Array.isArray(it[3])) {
+                                    for (let si = 0; si < it[3].length; si++) {
+                                        const sub = it[3][si];
+                                        const subLabelLower = typeof sub[1] === 'string' ? sub[1].toLowerCase() : '';
+                                        const subBaseLower = typeof sub[2] === 'number' ? String(recIndex.b[sub[2]] || '').toLowerCase() : '';
+                                        if (subLabelLower.includes(query) || subBaseLower.includes(query)) {
+                                            itemMatch = true;
+                                            break;
+                                        }
+                                    }
                                 }
-                                item.classList.add('is-match');
-                                matchCount++;
-
-                                const innerItems = item.querySelectorAll('.inner-item');
-                                if (innerItems.length > 0) {
-                                    itemTotal += innerItems.length;
-                                } else {
-                                    itemTotal += 1;
+                                if (itemMatch) {
+                                    matchedItems.push(it);
                                 }
-                            } else {
-                                item.style.display = 'none';
-                                item.classList.remove('is-match');
                             }
-                        });
-
-                        container.setAttribute('data-visible', Math.min(matchCount, 10).toString());
-                        const btn = container.nextElementSibling;
-                        if (btn && btn.classList.contains('load-more-btn')) {
-                            const remaining = matchCount - 10;
-                            if (remaining > 0) {
-                                btn.textContent = 'Show more (' + remaining + ' remaining)';
-                                btn.style.display = '';
-                            } else {
-                                btn.style.display = 'none';
+                            if (matchedItems.length > 0) {
+                                matchedGroups.push({
+                                    uri: fileUri,
+                                    basename: fileBase,
+                                    matchedCount: matchedItems.length,
+                                    items: matchedItems
+                                });
+                                logicalMatchedItems += matchedItems.length;
                             }
                         }
-
-                        if (matchCount > 0) hasVisibleItems = true;
-                        totalCardItems += itemTotal;
-
-                        const details = container.closest('details');
-                        if (details) {
-                            if ((uri || query.length > 0) && matchCount > 0) details.open = true;
-                        }
-                    });
-
-                    card.style.display = hasVisibleItems ? '' : 'none';
-                } else {
-                    card.style.display = (query.length === 0 || cardSearchMatches) ? '' : 'none';
-                    if (card.style.display !== 'none') {
-                        totalCardItems = 1;
                     }
+
+                    const prevState = cardPagingState[recIdx];
+                    const resetPaging = !prevState || prevState.lastFilterKey !== filterKey;
+                    const state = {
+                        lastFilterKey: filterKey,
+                        visibleFiles: resetPaging ? FILE_PAGE_STEP : prevState.visibleFiles,
+                        visibleItemsByUri: resetPaging ? {} : prevState.visibleItemsByUri,
+                        matchedGroups,
+                        matchedItemTotal: logicalMatchedItems,
+                        isFiltered: isAnyFilterActive
+                    };
+                    cardPagingState[recIdx] = state;
+
+                    card.style.display = logicalMatchedItems > 0 ? '' : 'none';
+                    renderCardItemsWindow(card, model, state, isAnyFilterActive);
+
+                    const details = card.querySelector('.rec-affected details');
+                    if (details && isAnyFilterActive && matchedGroups.length > 0) {
+                        details.open = true;
+                    }
+                } else if (model && model.m === 'files' && Array.isArray(model.f)) {
+                    const matchedFiles = [];
+                    for (let fi = 0; fi < model.f.length; fi++) {
+                        const uriIdx = model.f[fi];
+                        const fileUri = recIndex.u[uriIdx] || '';
+                        const fileBase = recIndex.b[uriIdx] || '';
+                        const fileUriLower = fileUri.toLowerCase();
+                        const fileBaseLower = fileBase.toLowerCase();
+
+                        const uriMatches = !uri || (fileUri === uri);
+                        if (!uriMatches) continue;
+
+                        let searchMatches = false;
+                        if (isTagSearch) {
+                            searchMatches = fileUriLower.length > 0 && tagFiles.some(tf => fileUriLower.includes(tf));
+                        } else {
+                            searchMatches = query.length === 0 || cardSearchMatches || fileUriLower.includes(query) || fileBaseLower.includes(query);
+                        }
+                        if (searchMatches) {
+                            matchedFiles.push({ uri: fileUri, basename: fileBase });
+                        }
+                    }
+                    logicalMatchedItems = matchedFiles.length;
+
+                    const prevState = cardPagingState[recIdx];
+                    const resetPaging = !prevState || prevState.lastFilterKey !== filterKey;
+                    const state = {
+                        lastFilterKey: filterKey,
+                        visibleFiles: resetPaging ? FILE_PAGE_STEP : prevState.visibleFiles,
+                        visibleItemsByUri: {},
+                        matchedFiles,
+                        matchedItemTotal: logicalMatchedItems,
+                        isFiltered: isAnyFilterActive
+                    };
+                    cardPagingState[recIdx] = state;
+
+                    card.style.display = logicalMatchedItems > 0 ? '' : 'none';
+                    renderCardFilesWindow(card, model, state, isAnyFilterActive);
+
+                    const details = card.querySelector('.rec-affected details');
+                    if (details && isAnyFilterActive && matchedFiles.length > 0) {
+                        details.open = true;
+                    }
+                } else {
+                    const matches = !uri && (query.length === 0 || cardSearchMatches);
+                    card.style.display = matches ? '' : 'none';
+                    logicalMatchedItems = matches ? (model ? model.tc : 1) : 0;
                 }
 
                 const summaryCount = card.querySelector('.summary-count');
                 if (summaryCount) {
-                    summaryCount.textContent = totalCardItems.toString();
-                }
-
-                const explanationEl = card.querySelector('.rec-explanation');
-                if (explanationEl) {
-                    const originalText = explanationEl.getAttribute('data-original-text');
-                    const originalCount = parseInt(explanationEl.getAttribute('data-original-count') || '0', 10);
-                    if (originalCount > 0 && totalCardItems !== originalCount) {
-                        const regex = new RegExp('\\\\b' + originalCount + '\\\\b');
-                        explanationEl.textContent = originalText.replace(regex, totalCardItems.toString());
-                    } else {
-                        explanationEl.textContent = originalText;
-                    }
+                    summaryCount.textContent = String(logicalMatchedItems);
                 }
 
                 if (card.style.display !== 'none') {
                     visibleCardCount++;
                     const cardType = card.getAttribute('data-type');
                     if (cardType) {
-                        typeCounts[cardType] = (typeCounts[cardType] || 0) + totalCardItems;
+                        typeCounts[cardType] = (typeCounts[cardType] || 0) + logicalMatchedItems;
                     }
                 }
             });
 
             const apHeader = document.getElementById('antipatterns-header');
-            if (apHeader && typeof recommendationCount === 'number') {
-                const isAnyFilter = query.length > 0 || uri.length > 0;
+            if (apHeader) {
+                const totalRecommendations = typeof DASHBOARD_RECOMMENDATION_COUNT === 'number'
+                    ? DASHBOARD_RECOMMENDATION_COUNT
+                    : cards.length;
+                const isAnyFilter = totalRecommendations > 0 && isAnyFilterActive;
                 apHeader.textContent = isAnyFilter
-                    ? ('Actionable Anti-patterns (' + visibleCardCount + ' of ' + recommendationCount + ')')
-                    : ('Actionable Anti-patterns (' + recommendationCount + ')');
+                    ? ('Actionable Anti-patterns (' + visibleCardCount + ' of ' + totalRecommendations + ')')
+                    : ('Actionable Anti-patterns (' + totalRecommendations + ')');
             }
             const emptyFilterEl = document.getElementById('rec-empty-filter-state');
             if (emptyFilterEl) {
@@ -1769,20 +2807,9 @@ export function getDashboardHtml(
                 const countSpan = badge.querySelector('.badge-count');
                 if (type && countSpan) {
                     const newCount = typeCounts[type] || 0;
-                    countSpan.textContent = newCount;
+                    countSpan.textContent = String(newCount);
                     const isPressed = query.length > 0 && query === type.toLowerCase();
                     badge.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
-                    if (isPressed) {
-                        badge.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
-                        badge.style.border = '1px solid transparent';
-                        badge.style.background = 'var(--vscode-button-background)';
-                        badge.style.color = 'var(--vscode-button-foreground)';
-                    } else {
-                        badge.style.boxShadow = '';
-                        badge.style.border = '1px solid var(--glass-border)';
-                        badge.style.background = 'rgba(128,128,128,0.15)';
-                        badge.style.color = '';
-                    }
                     if (newCount === 0 && !isPressed) {
                         badge.style.display = 'none';
                     } else {
@@ -1892,16 +2919,20 @@ export function getDashboardHtml(
         }
 
         function filterByTag(tagName) {
+            const normalizedTag = tagName.startsWith('@') ? tagName : ('@' + tagName);
+            const actionableCards = document.querySelectorAll('.rec-card[data-rec-card="true"]');
             const input = document.getElementById('search-input');
-            if (input) {
-                const normalizedTag = tagName.startsWith('@') ? tagName : ('@' + tagName);
-                input.value = (input.value.trim().toLowerCase() === normalizedTag.toLowerCase()) ? '' : normalizedTag;
-                applyFilters();
-                persistDashboardViewState();
-                const apHeader = document.getElementById('antipatterns-header');
-                if (apHeader && typeof apHeader.scrollIntoView === 'function') {
-                    apHeader.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'start' });
-                }
+            if (!input || actionableCards.length === 0) {
+                announceDashboardStatus('No active anti-patterns to filter by ' + normalizedTag);
+                return;
+            }
+            input.value = (input.value.trim().toLowerCase() === normalizedTag.toLowerCase()) ? '' : normalizedTag;
+            applyFilters();
+            persistDashboardViewState();
+            announceDashboardStatus(input.value ? ('Filtered anti-patterns by ' + normalizedTag) : 'Cleared tag filter');
+            const apHeader = document.getElementById('antipatterns-header');
+            if (apHeader && typeof apHeader.scrollIntoView === 'function') {
+                apHeader.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'start' });
             }
         }
         function clearAllDashboardFilters() {
@@ -1912,46 +2943,47 @@ export function getDashboardHtml(
             applyFilters();
             persistDashboardViewState();
             announceDashboardStatus('Cleared all dashboard filters');
+            if (searchInput && typeof searchInput.focus === 'function') {
+                const container = searchInput.closest ? searchInput.closest('.search-container') : null;
+                if (!container || container.style.display !== 'none') {
+                    searchInput.focus();
+                    return;
+                }
+            }
+            const mainEl = document.getElementById('dashboard-main');
+            if (mainEl && typeof mainEl.focus === 'function') {
+                mainEl.focus();
+            }
         }
         function showMoreItems(btn) {
-            const container = btn.previousElementSibling;
-            let visible = parseInt(container.getAttribute('data-visible') || '10', 10);
-            const items = Array.from(container.querySelectorAll('.filterable-item.is-match'));
-            const activeItems = items.length > 0 ? items : Array.from(container.querySelectorAll('.filterable-item'));
-
-            const newVisible = visible + 10;
-
-            for (let i = visible; i < newVisible && i < activeItems.length; i++) {
-                activeItems[i].style.display = '';
-            }
-
-            container.setAttribute('data-visible', newVisible.toString());
-
-            const remaining = activeItems.length - newVisible;
-            if (remaining > 0) {
-                btn.textContent = 'Show more (' + remaining + ' remaining)';
-            } else {
-                btn.style.display = 'none';
+            const card = btn && btn.closest ? btn.closest('.rec-card[data-rec-card="true"]') : null;
+            const recIdxAttr = (btn && btn.getAttribute && btn.getAttribute('data-rec-index')) || (card && card.getAttribute('data-rec-index'));
+            const recIdx = recIdxAttr !== null && recIdxAttr !== undefined ? parseInt(recIdxAttr, 10) : -1;
+            const model = recIndex && Array.isArray(recIndex.r) && recIdx >= 0 ? recIndex.r[recIdx] : null;
+            const state = recIdx >= 0 ? cardPagingState[recIdx] : null;
+            if (card && model && state) {
+                state.visibleFiles += FILE_PAGE_STEP;
+                if (model.m === 'items') {
+                    renderCardItemsWindow(card, model, state, Boolean(state.isFiltered));
+                } else if (model.m === 'files') {
+                    renderCardFilesWindow(card, model, state, Boolean(state.isFiltered));
+                }
+                return;
             }
         }
 
         function showMoreInnerItems(btn) {
-            const container = btn.previousElementSibling;
-            let visible = parseInt(container.getAttribute('data-visible') || '10', 10);
-            const items = Array.from(container.querySelectorAll('.inner-item'));
-
-            const newVisible = visible + 10;
-            for (let i = visible; i < newVisible && i < items.length; i++) {
-                items[i].style.display = 'flex';
-            }
-
-            container.setAttribute('data-visible', newVisible.toString());
-
-            const remaining = items.length - newVisible;
-            if (remaining > 0) {
-                btn.textContent = 'Show more (' + remaining + ' hidden)';
-            } else {
-                btn.style.display = 'none';
+            const card = btn && btn.closest ? btn.closest('.rec-card[data-rec-card="true"]') : null;
+            const recIdxAttr = (btn && btn.getAttribute && btn.getAttribute('data-rec-index')) || (card && card.getAttribute('data-rec-index'));
+            const fileUri = btn && btn.getAttribute ? btn.getAttribute('data-file') : null;
+            const recIdx = recIdxAttr !== null && recIdxAttr !== undefined ? parseInt(recIdxAttr, 10) : -1;
+            const model = recIndex && Array.isArray(recIndex.r) && recIdx >= 0 ? recIndex.r[recIdx] : null;
+            const state = recIdx >= 0 ? cardPagingState[recIdx] : null;
+            if (card && model && state && fileUri !== null && model.m === 'items') {
+                const current = state.visibleItemsByUri[fileUri] || ITEM_PAGE_STEP;
+                state.visibleItemsByUri[fileUri] = current + ITEM_PAGE_STEP;
+                renderCardItemsWindow(card, model, state, Boolean(state.isFiltered));
+                return;
             }
         }
 
@@ -1966,26 +2998,14 @@ export function getDashboardHtml(
                 searchInput.value = '';
                 applyFilters();
                 el.setAttribute('aria-pressed', 'false');
-                el.style.boxShadow = '';
-                el.style.border = '1px solid var(--glass-border)';
-                el.style.background = 'rgba(128,128,128,0.15)';
-                el.style.color = '';
                 announceDashboardStatus('Cleared anti-pattern filter');
             } else {
                 searchInput.value = type;
                 applyFilters();
                 document.querySelectorAll('.anti-pattern-badge').forEach(b => {
                     b.setAttribute('aria-pressed', 'false');
-                    b.style.boxShadow = '';
-                    b.style.border = '1px solid var(--glass-border)';
-                    b.style.background = 'rgba(128,128,128,0.15)';
-                    b.style.color = '';
                 });
                 el.setAttribute('aria-pressed', 'true');
-                el.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
-                el.style.border = '1px solid transparent';
-                el.style.background = 'var(--vscode-button-background)';
-                el.style.color = 'var(--vscode-button-foreground)';
                 announceDashboardStatus('Filtered by ' + type);
             }
 
@@ -1997,8 +3017,12 @@ export function getDashboardHtml(
         }
 
         function filterDashboard(query) { applyFilters(); }
-        // Initial render & CSP-safe delegated event listeners
+        // Initial render & idempotent CSP-safe delegated event listeners
+        let dashboardInitialized = false;
         function initDashboard() {
+            if (dashboardInitialized) return;
+            dashboardInitialized = true;
+
             renderTopTags('');
 
             const searchInput = document.getElementById('search-input');
@@ -2009,6 +3033,36 @@ export function getDashboardHtml(
             if (featureFilter) {
                 featureFilter.addEventListener('change', (e) => filterFeatures(e.target.value));
             }
+
+            document.querySelectorAll('.metric-header').forEach(el => {
+                el.addEventListener('click', function() {
+                    const panel = this.closest('.metric-panel');
+                    if (panel) {
+                        panel.classList.toggle('expanded');
+                        const isExpanded = panel.classList.contains('expanded');
+                        this.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+                        if (typeof persistDashboardViewState === 'function') {
+                            persistDashboardViewState();
+                        }
+                        if (isExpanded) {
+                            const delay = getDashboardScrollBehavior() === 'auto' ? 0 : 400;
+                            setTimeout(() => {
+                                panel.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
+                            }, delay);
+                        }
+                    }
+                });
+            });
+
+            document.querySelectorAll('details').forEach(el => {
+                el.addEventListener('toggle', function() {
+                    if (this.open) {
+                        setTimeout(() => {
+                            this.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
+                        }, 50);
+                    }
+                });
+            });
 
             document.addEventListener('keydown', (e) => {
                 if (!searchInput) return;
@@ -2093,10 +3147,23 @@ export function getDashboardHtml(
     <header class="header">
         <h1>Gherkin Health</h1>
         <div class="header-controls">
+            ${metrics.frameworkSummary && metrics.frameworkSummary.frameworksDetected.length > 0
+                ? `<span class="badge" title="Detected BDD framework(s) in workspace" aria-label="${escapeHtmlAttribute(`Detected BDD frameworks: ${metrics.frameworkSummary.frameworksDetected.join(', ')}`)}">${escapeHtml(metrics.frameworkSummary.frameworksDetected.join(' + '))}</span>`
+                : ''}
+            ${metrics.frameworkSummary?.staticCompleteness === 'partial'
+                ? `<span class="badge badge-suppressed" tabindex="0" role="status" style="cursor: help;" title="${escapeHtmlAttribute(`Static analysis is partial (${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s))`)}" aria-label="${escapeHtmlAttribute(`Partial static analysis: ${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s)`)}">Partial Static Analysis (${sanitizeNonNegativeInt(metrics.frameworkSummary.uncertainties.length)})</span>`
+                : ''}
             ${suppressedCount > 0
-                ? (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)
-                    ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(options.suppressionsUri)}" data-line="0" title="Open .gherkin-pt-suppressions.json">🛡️ ${suppressedCount} Suppressed</button>`
-                    : `<span class="badge badge-suppressed" style="cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>`)
+                ? (options?.suppressionsLinks && options.suppressionsLinks.length > 1
+                    ? options.suppressionsLinks
+                        .filter(link => link.count > 0)
+                        .map(link => isAllowedOpenFileUri(link.uri)
+                            ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(link.uri)}" data-line="0" title="${escapeHtmlAttribute(`Open ${link.folderName}/.gherkin-pt-suppressions.json`)}">🛡️ ${escapeHtml(link.folderName)}: ${sanitizeNonNegativeInt(link.count, 0)} Suppressed</button>`
+                            : `<span class="badge badge-suppressed" style="cursor: help;" title="${escapeHtmlAttribute(`See ${link.folderName}/.gherkin-pt-suppressions.json for details`)}">🛡️ ${escapeHtml(link.folderName)}: ${sanitizeNonNegativeInt(link.count, 0)} Suppressed</span>`)
+                        .join('')
+                    : (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)
+                        ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(options.suppressionsUri)}" data-line="0" title="Open .gherkin-pt-suppressions.json">🛡️ ${suppressedCount} Suppressed</button>`
+                        : `<span class="badge badge-suppressed" style="cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>`))
                 : ''}
             <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard" aria-label="Refresh Dashboard">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2194,15 +3261,17 @@ export function getDashboardHtml(
 
     ${snapshots.length > 1 ? `
     <h2 class="section-title">Historical Trends</h2>
-    <div class="premium-card" style="padding: 32px; margin-bottom: 60px;">
-        <canvas id="trendsChart" width="1000" height="250" role="img" aria-label="Historical quality trends chart"></canvas>
+    <div class="premium-card trends-chart-card">
+        <div class="trends-chart-wrap">
+            <canvas id="trendsChart" width="1000" height="250" role="img" aria-label="Historical quality trends chart"></canvas>
+        </div>
     </div>
     ` : ''}
 
     </div> <!-- end hide-on-search -->
     ${recommendations.length > 0 ? `
     <h2 class="section-title" id="antipatterns-header">Actionable Anti-patterns</h2>
-    <p style="color: var(--vscode-descriptionForeground); margin-bottom: 16px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.4s;">Prioritized anti-patterns affecting the health, maintenance, and reliability of your Gherkin tests.</p>
+    <p class="antipatterns-subtitle">Prioritized anti-patterns affecting the health, maintenance, and reliability of your Gherkin tests.</p>
 
     <div class="search-container" role="search">
         <div class="search-input-wrap">
@@ -2221,7 +3290,7 @@ export function getDashboardHtml(
         <button type="button" id="clear-all-filters-btn" class="filter-reset-btn" data-action="clear-filters" style="display: none;">Clear Filters</button>
     </div>
 
-    <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.45s;">
+    <div class="antipatterns-badge-bar">
         ${(() => {
             const aggregated: Record<string, number> = {};
             recommendations.forEach(r => {
@@ -2243,7 +3312,7 @@ export function getDashboardHtml(
             };
             return Object.entries(aggregated).map(([type, count]) => {
                 const emoji = emojis[type] || '⚠️';
-                return `<button type="button" class="anti-pattern-badge" aria-pressed="false" data-action="filter-type" data-type="${escapeHtmlAttribute(type)}" style="cursor: pointer; color: inherit; font-family: inherit; background: rgba(128,128,128,0.15); border: 1px solid var(--glass-border); padding: 4px 12px; border-radius: 20px; font-size: 0.9em; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;">
+                return `<button type="button" class="anti-pattern-badge" aria-pressed="false" data-action="filter-type" data-type="${escapeHtmlAttribute(type)}">
                     <span aria-hidden="true">${emoji}</span> <span class="badge-count">${count}</span> ${escapeHtml(type)}
                 </button>`;
             }).join('');
@@ -2251,18 +3320,17 @@ export function getDashboardHtml(
     </div>
 
     <div class="rec-grid">
-        ${recommendations.map(rec => {
+        ${recommendations.map((rec, recIdx) => {
             const type = rec.title.includes(':') ? rec.title.split(':')[0].trim() : rec.title;
-            const originalCount = (rec.affectedItems && rec.affectedItems.length) || (rec.affectedFiles && rec.affectedFiles.length) || 1;
             const severityToken = sanitizeCssClassToken(rec.severity, 'info');
             const severitySymbol = severityToken === 'error' ? '✗' : (severityToken === 'warning' ? '⚠' : 'ℹ');
             return `
-            <div class="premium-card rec-card" data-type="${escapeHtmlAttribute(type)}">
+            <div class="premium-card rec-card" data-rec-card="true" data-rec-index="${recIdx}" data-type="${escapeHtmlAttribute(type)}">
                 <div class="rec-header">
                     <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
                     <span class="severity-badge severity-${severityToken}" aria-label="Severity: ${escapeHtmlAttribute(String(rec.severity ?? 'info'))}"><span aria-hidden="true">${severitySymbol}</span><span>${escapeHtml(String(rec.severity ?? ''))}</span></span>
                 </div>
-                <p class="rec-explanation" data-original-text="${escapeHtmlAttribute(rec.explanation)}" data-original-count="${sanitizeNonNegativeInt(originalCount, 1)}">${escapeHtml(rec.explanation)}</p>
+                <p class="rec-explanation">${escapeHtml(rec.explanation)}</p>
                 <div class="rec-fix">
                     <strong>Suggested Fix:</strong> ${escapeHtml(rec.suggestedFix)}
                     ${rec.id === 'undefined-steps' ? `
@@ -2289,7 +3357,8 @@ export function getDashboardHtml(
                             const fileUris = Object.keys(grouped);
                             const renderedFiles = fileUris.slice(0, MAX_FILES);
                             return `
-                            <div data-visible="10" data-items-list="true" style="margin-top: 12px;">
+                            <div class="rec-window-status" style="font-size: 0.85em; opacity: 0.8; margin-top: 8px;">${rec.affectedItems.length} total | Showing ${renderedFiles.length} of ${fileUris.length} ${fileUris.length === 1 ? 'file' : 'files'}${fileUris.length > MAX_FILES ? ` (${fileUris.length - MAX_FILES} more files not shown)` : ''}</div>
+                            <div data-visible="10" data-items-list="true" data-rec-index="${recIdx}" style="margin-top: 12px;">
                                 ${renderedFiles.map((uri, i) => {
                                     const items = grouped[uri];
                                     const renderedItems = items.slice(0, MAX_ITEMS);
@@ -2333,14 +3402,14 @@ export function getDashboardHtml(
                                                 `;
                                             }).join('')}
                                         </div>
-                                        ${renderedItems.length > 10 ? `<button type="button" class="load-more-inner-btn" data-action="show-more-inner" style="margin-top: 8px; margin-left: 28px; background: transparent; border: 1px solid var(--glass-border); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 4px 10px; border-radius: 12px; font-size: 0.85em; font-weight: 500;">Show more (${renderedItems.length - 10} hidden)</button>` : ''}
-                                        ${items.length > MAX_ITEMS ? `<div style="margin-top: 8px; margin-left: 28px; font-size: 0.85em; opacity: 0.7; font-style: italic;">...and ${items.length - MAX_ITEMS} more items not shown</div>` : ''}
+                                        ${renderedItems.length > 10 ? `<button type="button" class="load-more-inner-btn" data-action="show-more-inner" data-rec-index="${recIdx}" data-file="${escapeHtmlAttribute(uri)}" style="margin-top: 8px; margin-left: 28px; background: transparent; border: 1px solid var(--glass-border); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 4px 10px; border-radius: 12px; font-size: 0.85em; font-weight: 500;">Show more (${renderedItems.length - 10} hidden)</button>` : ''}
+                                        ${items.length > MAX_ITEMS ? `<div data-static-truncation="true" style="margin-top: 8px; margin-left: 28px; font-size: 0.85em; opacity: 0.7; font-style: italic;">...and ${items.length - MAX_ITEMS} more items not shown</div>` : ''}
                                     </div>
                                     `;
                                 }).join('')}
                             </div>
-                            ${renderedFiles.length > 10 ? `<button type="button" class="load-more-btn" data-action="show-more">Show more (${renderedFiles.length - 10} files hidden)</button>` : ''}
-                            ${fileUris.length > MAX_FILES ? `<div style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${fileUris.length - MAX_FILES} more files not shown</div>` : ''}
+                            <button type="button" class="load-more-btn" data-action="show-more" data-rec-index="${recIdx}" style="${fileUris.length > 10 ? '' : 'display: none;'}">Show more (${Math.max(0, fileUris.length - 10)} files remaining)</button>
+                            ${fileUris.length > MAX_FILES ? `<div data-static-truncation="true" style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${fileUris.length - MAX_FILES} more files not shown</div>` : ''}
                             `;
                         })()}
                     </details>
@@ -2352,13 +3421,14 @@ export function getDashboardHtml(
                         ${(() => {
                             const MAX_FILES = 30;
                             const renderedFiles = rec.affectedFiles.slice(0, MAX_FILES);
-                            return `<ul data-visible="10" data-files-list="true">` +
+                            return `<div class="rec-window-status" style="font-size: 0.85em; opacity: 0.8; margin-top: 8px;">${rec.affectedFiles.length} total | Showing ${renderedFiles.length} of ${rec.affectedFiles.length} ${rec.affectedFiles.length === 1 ? 'file' : 'files'}${rec.affectedFiles.length > MAX_FILES ? ` (${rec.affectedFiles.length - MAX_FILES} more files not shown)` : ''}</div>` +
+                                `<ul data-visible="10" data-files-list="true" data-rec-index="${recIdx}">` +
                                 renderedFiles.map((uri, i) => `
                                     <li data-file="${escapeHtmlAttribute(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''}">${renderLink(uri, 0, uri.split('/').pop() || uri)}</li>
                                 `).join('') +
                                 `</ul>` +
-                                (renderedFiles.length > 10 ? `<button type="button" class="load-more-btn" data-action="show-more">Show more (${renderedFiles.length - 10} hidden)</button>` : '') +
-                                (rec.affectedFiles.length > MAX_FILES ? `<div style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${rec.affectedFiles.length - MAX_FILES} more files not shown</div>` : '');
+                                `<button type="button" class="load-more-btn" data-action="show-more" data-rec-index="${recIdx}" style="${rec.affectedFiles.length > 10 ? '' : 'display: none;'}">Show more (${Math.max(0, rec.affectedFiles.length - 10)} remaining)</button>` +
+                                (rec.affectedFiles.length > MAX_FILES ? `<div data-static-truncation="true" style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${rec.affectedFiles.length - MAX_FILES} more files not shown</div>` : '');
                         })()}
                     </details>
                 </div>` : ''}
@@ -2372,15 +3442,18 @@ export function getDashboardHtml(
         <button type="button" class="filter-reset-btn" data-action="clear-filters">Clear Filters</button>
     </div>
     ` : `
-    <div class="search-container" role="search" style="display: none;">
-        <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, @tags, or anti-patterns...">
-    </div>
-    <h3 id="antipatterns-header" style="margin-bottom: 20px; font-weight: 500;">Actionable Anti-patterns</h3>
+    <h2 class="section-title" id="antipatterns-header">Actionable Anti-patterns (0)</h2>
     <div class="rec-grid">
-        <div class="rec-card" style="text-align: center; grid-column: 1 / -1; padding: 40px;">
-            <span style="font-size: 32px; display: block; margin-bottom: 16px;">🎉</span>
-            <h3 style="margin: 0;">Amazing!</h3>
-            <p style="color: var(--vscode-descriptionForeground);">Your workspace is perfectly healthy. No anti-patterns found.</p>
+        <div id="rec-clean-state" class="premium-card rec-clean-state" role="status" aria-labelledby="rec-clean-state-heading">
+            ${suppressedCount > 0 ? `
+            <span aria-hidden="true" style="font-size: 32px; display: block; margin-bottom: 16px;">🛡️</span>
+            <h3 id="rec-clean-state-heading" style="margin: 0 0 8px 0;">All anti-patterns suppressed</h3>
+            <p style="color: var(--vscode-descriptionForeground); margin: 0;">No active anti-patterns remain (${suppressedCount} suppressed in .gherkin-pt-suppressions.json).</p>
+            ` : `
+            <span aria-hidden="true" style="font-size: 32px; display: block; margin-bottom: 16px;">🎉</span>
+            <h3 id="rec-clean-state-heading" style="margin: 0 0 8px 0;">Amazing!</h3>
+            <p style="color: var(--vscode-descriptionForeground); margin: 0;">Your workspace is perfectly healthy. No anti-patterns found.</p>
+            `}
         </div>
     </div>
     `}
@@ -2494,6 +3567,9 @@ export function getDashboardHtml(
             return {
                 textColor: readToken('--gpt-fg', readToken('--vscode-foreground', 'currentColor')),
                 gridColor: readToken('--gpt-border-strong', readToken('--vscode-editorWidget-border', 'rgba(128,128,128,0.2)')),
+                tooltipBg: readToken('--vscode-editorHoverWidget-background', readToken('--gpt-surface', '#1e1e1e')),
+                tooltipFg: readToken('--vscode-editorHoverWidget-foreground', readToken('--gpt-fg', '#ffffff')),
+                tooltipBorder: readToken('--vscode-contrastBorder', readToken('--gpt-border-strong', 'rgba(128,128,128,0.35)')),
                 fontFamily: readToken('--gpt-font-family', 'sans-serif'),
                 passedColor: readToken('--gpt-status-passed', '#2da44e'),
                 warningColor: readToken('--gpt-status-errored', '#d97706'),
@@ -2529,8 +3605,16 @@ export function getDashboardHtml(
                             if (trendsChart.options.scales.y.ticks) trendsChart.options.scales.y.ticks.color = palette.textColor;
                         }
                     }
-                    if (trendsChart.options && trendsChart.options.plugins && trendsChart.options.plugins.legend && trendsChart.options.plugins.legend.labels) {
-                        trendsChart.options.plugins.legend.labels.color = palette.textColor;
+                    if (trendsChart.options && trendsChart.options.plugins) {
+                        if (trendsChart.options.plugins.legend && trendsChart.options.plugins.legend.labels) {
+                            trendsChart.options.plugins.legend.labels.color = palette.textColor;
+                        }
+                        if (trendsChart.options.plugins.tooltip) {
+                            trendsChart.options.plugins.tooltip.backgroundColor = palette.tooltipBg;
+                            trendsChart.options.plugins.tooltip.titleColor = palette.tooltipFg;
+                            trendsChart.options.plugins.tooltip.bodyColor = palette.tooltipFg;
+                            trendsChart.options.plugins.tooltip.borderColor = palette.tooltipBorder;
+                        }
                     }
                     trendsChart.update('none');
                 }
@@ -2572,7 +3656,16 @@ export function getDashboardHtml(
                             x: { grid: { color: initialPalette.gridColor, display: false }, ticks: { color: initialPalette.textColor } },
                             y: { min: 0, max: 100, grid: { color: initialPalette.gridColor, borderDash: [5, 5] }, ticks: { color: initialPalette.textColor } }
                         },
-                        plugins: { legend: { labels: { color: initialPalette.textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } } },
+                        plugins: {
+                            legend: { labels: { color: initialPalette.textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } },
+                            tooltip: {
+                                backgroundColor: initialPalette.tooltipBg,
+                                titleColor: initialPalette.tooltipFg,
+                                bodyColor: initialPalette.tooltipFg,
+                                borderColor: initialPalette.tooltipBorder,
+                                borderWidth: 1
+                            }
+                        },
                         interaction: { mode: 'index', intersect: false }
                     }
                 });
@@ -2598,36 +3691,6 @@ export function getDashboardHtml(
             window.addEventListener('pagehide', disconnectThemeObserver);
             window.addEventListener('beforeunload', disconnectThemeObserver);
         }
-
-        document.querySelectorAll('.metric-header').forEach(el => {
-            el.addEventListener('click', function() {
-                const panel = this.closest('.metric-panel');
-                if (panel) {
-                    panel.classList.toggle('expanded');
-                    const isExpanded = panel.classList.contains('expanded');
-                    this.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
-                    if (typeof persistDashboardViewState === 'function') {
-                        persistDashboardViewState();
-                    }
-                    if (isExpanded) {
-                        const delay = getDashboardScrollBehavior() === 'auto' ? 0 : 400;
-                        setTimeout(() => {
-                            panel.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
-                        }, delay);
-                    }
-                }
-            });
-        });
-
-        document.querySelectorAll('details').forEach(el => {
-            el.addEventListener('toggle', function() {
-                if (this.open) {
-                    setTimeout(() => {
-                        this.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
-                    }, 50);
-                }
-            });
-        });
 
         filterFeatures('');
         if (typeof restoreDashboardViewState === 'function') {

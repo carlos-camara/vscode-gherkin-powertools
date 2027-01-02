@@ -23,6 +23,7 @@ import { dialectService } from './dialect';
 import { isPythonResourceUri, toZeroBasedUsageLine } from './utils/sourceNavigation';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import {
+    buildLiteralBehaveStepPattern,
     encodeTripleSingleQuotedBody,
     generateStepFunctionName,
     hasExistingStepDefinition,
@@ -213,11 +214,22 @@ function canRepresentInRawQuote(body: string, delimiter: PythonQuoteDelimiter): 
     return !body.includes(delimiter) && !body.endsWith(delimiter[0]);
 }
 
+function escapeControlCharactersForPython(input: string): string {
+    return input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u2028\u2029]/g, ch => {
+        const code = ch.charCodeAt(0);
+        if (code <= 0xff) {
+            return `\\x${code.toString(16).padStart(2, '0')}`;
+        }
+        return `\\u${code.toString(16).padStart(4, '0')}`;
+    });
+}
+
 function encodeNonRawBody(value: string, delimiter: PythonQuoteDelimiter, isFString: boolean): string {
     let encoded = isFString
         ? value.replace(/\{/g, '{{').replace(/\}/g, '}}')
         : value;
     encoded = encoded.replace(/\\/g, '\\\\');
+    encoded = escapeControlCharactersForPython(encoded);
 
     if (delimiter.length === 1) {
         encoded = encoded
@@ -680,7 +692,7 @@ export class StepRefactoringService {
         const oldPattern = unescapePythonStringLiteral(rawOldPattern, isRawOldPattern);
         const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as StepMatcherType;
         const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
-            ? this.symbolCache.getCustomTypes()
+            ? this.symbolCache.getCustomTypes(document.uri)
             : undefined;
 
         for (const usage of usages) {
@@ -866,9 +878,7 @@ export class StepRefactoringService {
             const pyContent = typeof pyDoc.getText === 'function' ? pyDoc.getText() : '';
             const activeMatcher = detectActiveStepMatcher(pyContent);
             const effectiveMatcher = activeMatcher === 're' || activeMatcher === 'cfparse' ? activeMatcher : 'parse';
-            const effectivePattern = effectiveMatcher === 're'
-                ? `^${escapeRegexLiteral(cleanNewName)}$`
-                : cleanNewName.replace(/\{/g, '{{').replace(/\}/g, '}}');
+            const effectivePattern = buildLiteralBehaveStepPattern(cleanNewName, effectiveMatcher);
 
             if (hasExistingStepDefinition(pyContent, effectivePattern, keyword, effectiveMatcher, cleanNewName)) {
                 vscode.window.showWarningMessage(

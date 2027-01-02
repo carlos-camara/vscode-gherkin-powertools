@@ -18,6 +18,8 @@ import { ConfigurationService, DEFAULT_CONFIG } from '../../configuration';
 import { DiagnosticEngine } from '../../diagnostics';
 import { setAsyncFsAdapterForTesting } from '../../utils/asyncFs';
 import { ResourceIdentity } from '../../utils/resourceIdentity';
+import { RULES_REGISTRY } from '../../rules';
+import { resolveConfiguredFeaturesBaseDir } from '../../frameworks/pytestBddBindings';
 
 function createRecordingDiagnosticCollection(): {
     collection: vscode.DiagnosticCollection;
@@ -365,5 +367,56 @@ suite('Project Configuration File Resolution Test Suite', () => {
         assert.strictEqual(resolved!.uri?.toString(true), 'vscode-remote://ssh-remote+box/srv/project/.gherkin.json');
         assert.strictEqual(resolved!.shadowedUris?.length, 1);
         assert.strictEqual(resolved!.shadowedUris?.[0].toString(true), 'vscode-remote://ssh-remote+box/srv/project/.gherkin');
+    });
+
+    test('Remote disconnect or root EACCES never fabricates shadowedUris for non-existent aliases, schema aligns with RULES_REGISTRY, and .pytest.ini is recognized', async () => {
+        const remoteRoot = vscode.Uri.parse('vscode-remote://ssh-remote+box/srv/project');
+        const resolved = await resolveProjectConfigInRoot(remoteRoot, async () => ({
+            kind: 'io_error',
+            code: 'Unavailable',
+            message: 'Remote host disconnected',
+            isRemote: true
+        }));
+
+        assert.ok(resolved);
+        assert.strictEqual(resolved!.errorCategory, 'io_error');
+        assert.strictEqual(
+            resolved!.shadowedUris,
+            undefined,
+            'Access/IO errors on lower-precedence aliases must never emit bogus shadowed-alias warnings'
+        );
+
+        // Verify gherkin-powertools.schema.json has no duplicate rule keys and matches RULES_REGISTRY
+        const schemaPath = path.resolve(__dirname, '../../../gherkin-powertools.schema.json');
+        const rawSchemaText = fs.readFileSync(schemaPath, 'utf8');
+        const lastPropsIdx = rawSchemaText.lastIndexOf('"properties"');
+        assert.ok(lastPropsIdx > 0, 'Expected rules.properties block in gherkin-powertools.schema.json');
+        const rulesBlock = rawSchemaText.slice(lastPropsIdx);
+        const rawRuleKeys = Array.from(rulesBlock.matchAll(/^\s*"([a-z0-9-]+)"\s*:/gm))
+            .map(m => m[1])
+            .filter(k => k !== 'properties');
+        assert.strictEqual(
+            rawRuleKeys.length,
+            new Set(rawRuleKeys).size,
+            'gherkin-powertools.schema.json must not contain duplicate rule property keys'
+        );
+        const parsedSchema = JSON.parse(rawSchemaText);
+        const schemaRuleKeys = new Set(Object.keys(parsedSchema.properties.rules.properties));
+        for (const ruleId of Object.keys(RULES_REGISTRY)) {
+            assert.ok(schemaRuleKeys.has(ruleId), `Schema rules.properties must include RULES_REGISTRY key "${ruleId}"`);
+        }
+        for (const schemaRule of schemaRuleKeys) {
+            assert.ok(
+                Object.prototype.hasOwnProperty.call(RULES_REGISTRY, schemaRule),
+                `Schema rules.properties key "${schemaRule}" must exist in RULES_REGISTRY`
+            );
+        }
+
+        // Verify .pytest.ini is recognized in static pytest-bdd config precedence
+        const baseDir = resolveConfiguredFeaturesBaseDir([
+            { fileName: '.pytest.ini', content: '[pytest]\nbdd_features_base_dir = specs/features\n' }
+        ]);
+        assert.strictEqual(baseDir?.value, 'specs/features');
+        assert.strictEqual(baseDir?.sourceFile, '.pytest.ini');
     });
 });

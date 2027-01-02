@@ -21,6 +21,15 @@ export interface WorkspaceEventMap {
     diagnosticsConfigChanged: { folder?: vscode.WorkspaceFolder };
     formattingConfigChanged: { folder?: vscode.WorkspaceFolder };
     executionConfigChanged: { folder?: vscode.WorkspaceFolder };
+    pytestBddScopeInvalidated: {
+        folder?: vscode.WorkspaceFolder;
+        projectRootCanonicalUri: string;
+        reason: string;
+        scope: 'feature' | 'module_bindings' | 'fixture_subtree' | 'project';
+        invalidatedFeatureUris: readonly string[];
+        invalidatedModuleUris: readonly string[];
+        invalidatedConftestUris: readonly string[];
+    };
     suppressionsChanged: { folder?: vscode.WorkspaceFolder };
     textDocumentChanged: { event: vscode.TextDocumentChangeEvent };
     textDocumentOpened: { document: vscode.TextDocument };

@@ -6,10 +6,12 @@ import * as path from 'path';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import {
+    analyzeOutlineStepForGeneration,
     buildGeneratedStepDefinition,
     batchCreateStepDefinitions,
     createStepDefinition,
     extractGeneratedStepParameters,
+    extractOutlineExampleRowsFromFeatureText,
     generateStepFunctionName,
     hasExistingStepDefinition,
     PYTHON_RESERVED_KEYWORDS,
@@ -22,6 +24,8 @@ import { discoveryService } from '../../discovery';
 import { WorkspaceGraph } from '../../graph';
 import { StepRefactoringService, formatPythonStringLiteral } from '../../refactoring';
 import { detectActiveStepMatcher } from '../../tokenizer';
+import { resolveUniquePythonFunctionName } from '../../utils/stepDefinitionGenerator';
+import { buildPytestBddQuickFixStub } from '../../frameworks/pytestBddEditorService';
 
 function findPythonBinary(): string | undefined {
     const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
@@ -35,6 +39,56 @@ function findPythonBinary(): string | undefined {
 }
 
 const PYTHON_BIN = findPythonBinary();
+
+function resolveBehavePythonBinary(): string | undefined {
+    const envExe = process.env.GHERKIN_PT_BEHAVE_PYTHON?.trim();
+    const matrixTier = process.env.GHERKIN_PT_MATRIX_TIER?.trim();
+    const candidates = envExe
+        ? [envExe]
+        : (process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']);
+    for (const cmd of candidates) {
+        const probe = cp.spawnSync(cmd, ['-c', 'import behave; print(behave.__version__)'], {
+            encoding: 'utf8',
+            timeout: 8000,
+            windowsHide: true,
+            shell: false,
+            env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+        });
+        if (!probe.error && probe.status === 0) {
+            return cmd;
+        }
+    }
+    if (envExe || matrixTier) {
+        assert.fail(
+            `Provisioned Behave environment requires behave (GHERKIN_PT_BEHAVE_PYTHON=${envExe || '<unset>'}, GHERKIN_PT_MATRIX_TIER=${matrixTier || '<unset>'}).`
+        );
+    }
+    return undefined;
+}
+
+function runBehaveInProject(pythonExe: string, projectDir: string, extraArgs: readonly string[] = []): cp.SpawnSyncReturns<string> {
+    return cp.spawnSync(
+        pythonExe,
+        ['-m', 'behave', '--no-color', '--no-capture', '--no-snippets', ...extraArgs],
+        {
+            cwd: projectDir,
+            encoding: 'utf8',
+            timeout: 15000,
+            windowsHide: true,
+            shell: false,
+            env: {
+                ...process.env,
+                PYTHONDONTWRITEBYTECODE: '1',
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8'
+            }
+        }
+    );
+}
+
+function replacePendingBodyWithPass(code: string): string {
+    return code.replace(/^[ \t]*raise NotImplementedError\([^\r\n]*\)/gm, '    pass');
+}
 
 function assertValidPythonSyntax(source: string, label: string): void {
     if (!PYTHON_BIN) {
@@ -82,7 +136,7 @@ suite('Generated Step Definitions Validation Suite', () => {
 
     setup(() => {
         sandbox = sinon.createSandbox();
-        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-gen-steps-'));
+        tempDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-gen-steps-')));
     });
 
     teardown(() => {
@@ -514,5 +568,590 @@ suite('Generated Step Definitions Validation Suite', () => {
         assert.strictEqual(await batchCreateStepDefinitions([{ text: 'cancelled step', keyword: 'Then' }], undefined, cts.token), undefined);
         assert.strictEqual(applyStub.called, false);
         cts.dispose();
+    });
+
+    test('resolveUniquePythonFunctionName avoids async def collisions and buildPytestBddQuickFixStub generates valid Python 3 for keyword placeholders, braces, control chars, and multiline imports', () => {
+        const asyncSource = [
+            'from pytest_bdd import (',
+            '    given,',
+            '    parsers,',
+            ')',
+            '',
+            'async def step_user_ready():',
+            '    pass',
+            ''
+        ].join('\n');
+
+        assert.strictEqual(
+            resolveUniquePythonFunctionName('step_user_ready', asyncSource),
+            'step_user_ready_1',
+            'Must avoid colliding with existing async def function'
+        );
+
+        const stub = buildPytestBddQuickFixStub(
+            'payload {raw} for <class> and <user-name>\u0007',
+            'given',
+            asyncSource
+        );
+        assert.strictEqual(
+            stub.importStatement,
+            undefined,
+            'Multiline parenthesized from pytest_bdd import (given, parsers) must be detected'
+        );
+        assert.ok(stub.insertText.includes('{{raw}}'), 'Literal braces must be escaped inside parsers.parse');
+        assert.ok(stub.insertText.includes('param_class'), 'Python keyword placeholder <class> must be sanitized');
+        assert.ok(stub.insertText.includes('user_name'), 'Hyphenated placeholder <user-name> must be sanitized');
+        assert.ok(stub.insertText.includes('\\x07'), 'Control characters must be safely escaped');
+        assertValidPythonSyntax(`${asyncSource}\n${stub.insertText}`, 'pytest-bdd quick fix stub with keyword placeholder and braces');
+    });
+
+    test('Generated Behave re, parse, and cfparse step definitions register and execute cleanly in real Behave across single, batch, extraction, and literal dollar cases', async function () {
+        this.timeout(25_000);
+        const behavePython = resolveBehavePythonBinary();
+
+        // 1. Direct buildGeneratedStepDefinition contract for matcherType: 're'
+        const payGen = buildGeneratedStepDefinition('I pay £5.50', 'Given', { matcherType: 're' });
+        assert.strictEqual(payGen.matcherType, 're');
+        assert.ok(!payGen.pattern.startsWith('^'), `Behave re pattern must not start with ^: ${payGen.pattern}`);
+        assert.ok(!payGen.pattern.endsWith('$'), `Behave re pattern must not end with $: ${payGen.pattern}`);
+
+        const trailingDollarGen = buildGeneratedStepDefinition('the currency symbol is $', 'Given', { matcherType: 're' });
+        assert.ok(!trailingDollarGen.pattern.endsWith('$'), `Trailing literal $ must not end with $: ${trailingDollarGen.pattern}`);
+
+        const numericTrailingDollarGen = buildGeneratedStepDefinition('I pay 10$', 'When', { matcherType: 're' });
+        assert.ok(!numericTrailingDollarGen.pattern.endsWith('$'), `Numeric + trailing $ must not end with $: ${numericTrailingDollarGen.pattern}`);
+
+        const reTemplateCases: Array<{ keyword: 'Given' | 'When' | 'Then'; stepText: string; concreteText: string }> = [
+            { keyword: 'Given', stepText: 'I pay £5.50', concreteText: 'I pay £5.50' },
+            { keyword: 'Given', stepText: 'the currency symbol is $', concreteText: 'the currency symbol is $' },
+            { keyword: 'When', stepText: 'I pay 10$', concreteText: 'I pay 10$' },
+            { keyword: 'Then', stepText: 'the invoice total is $19.99 (USD)', concreteText: 'the invoice total is $19.99 (USD)' },
+            { keyword: 'Given', stepText: '^caret starts the step', concreteText: '^caret starts the step' },
+            { keyword: 'When', stepText: 'the customer "Alice" orders 3 items', concreteText: 'the customer "Alice" orders 3 items' },
+            { keyword: 'When', stepText: 'user enters "" in field "notes"', concreteText: 'user enters "" in field "notes"' },
+            { keyword: 'Then', stepText: 'user says "hello \\"world\\""', concreteText: 'user says "hello \\"world\\""' },
+            { keyword: 'Given', stepText: 'user "<user-name>" buys <item> for 25 EUR', concreteText: 'user "bob" buys book for 25 EUR' },
+            { keyword: 'When', stepText: "I'm at C:\\temp\\report.csv", concreteText: "I'm at C:\\temp\\report.csv" },
+            { keyword: 'Then', stepText: 'price matches [a-z]+ and (group)? literally', concreteText: 'price matches [a-z]+ and (group)? literally' },
+            { keyword: 'Given', stepText: 'el usuario recibe café con 2 croissants', concreteText: 'el usuario recibe café con 2 croissants' }
+        ];
+
+        // Verify TS matcher still enforces full-line boundaries (exact matches; prefix/suffix rejected)
+        const tsReDir = path.join(tempDir, 'ts-re-bounds');
+        fs.mkdirSync(tsReDir, { recursive: true });
+        const tsReserved = new Set<string>();
+        const tsBlocks = ['from behave import given, when, then, step, use_step_matcher', 'use_step_matcher("re")', ''];
+        for (const c of reTemplateCases) {
+            const gen = buildGeneratedStepDefinition(c.stepText, c.keyword, {
+                matcherType: 're',
+                reservedFuncNames: tsReserved
+            });
+            tsReserved.add(gen.funcName);
+            assert.ok(!gen.pattern.startsWith('^') && !gen.pattern.endsWith('$'), `Forbidden boundary anchor in: ${gen.pattern}`);
+            tsBlocks.push(replacePendingBodyWithPass(gen.code));
+        }
+        const tsReSource = tsBlocks.join('\n');
+        const tsRePath = path.join(tsReDir, 're_steps.py');
+        fs.writeFileSync(tsRePath, tsReSource, 'utf8');
+        const tsCache = new SymbolCache();
+        (tsCache as unknown as { isInitialized: boolean }).isInitialized = true;
+        await tsCache.updateFile(vscode.Uri.file(tsRePath));
+
+        for (const c of reTemplateCases) {
+            const pyKw = c.keyword.toLowerCase() as 'given' | 'when' | 'then';
+            const exact = await tsCache.resolveStep(c.concreteText, pyKw);
+            assert.strictEqual(exact.status, 'resolved', `TS cache must resolve exact re step "${c.concreteText}"`);
+            const prefix = await tsCache.resolveStep(`prefix ${c.concreteText}`, pyKw);
+            assert.strictEqual(prefix.status, 'undefined', `TS cache must reject extra prefix for "${c.concreteText}"`);
+            const suffix = await tsCache.resolveStep(`${c.concreteText} suffix`, pyKw);
+            assert.strictEqual(suffix.status, 'undefined', `TS cache must reject extra suffix for "${c.concreteText}"`);
+        }
+
+        // Duplicate check must also enforce full-step boundaries rather than substring matches
+        assert.strictEqual(
+            hasExistingStepDefinition(tsReSource, 'I pay £5.50', 'given', 're', 'I pay £5.50'),
+            true
+        );
+        assert.strictEqual(
+            hasExistingStepDefinition(tsReSource, 'prefix I pay £5.50', 'given', 're', 'prefix I pay £5.50'),
+            false
+        );
+        assert.strictEqual(
+            hasExistingStepDefinition(tsReSource, 'I pay £5.50 suffix', 'given', 're', 'I pay £5.50 suffix'),
+            false
+        );
+
+        // 2. Exercise createStepDefinition (single), batchCreateStepDefinitions (batch), and extractStep under re, parse, cfparse
+        const projectDir = path.join(tempDir, 'behave-live-project');
+        const stepsDir = path.join(projectDir, 'features', 'steps');
+        fs.mkdirSync(stepsDir, { recursive: true });
+
+        // 2a. Single generation under `re` via createStepDefinition
+        const singleRePath = path.join(stepsDir, 'single_re_steps.py');
+        const singleReHeader = 'from behave import given, when, then, step, use_step_matcher\nuse_step_matcher("re")\n';
+        fs.writeFileSync(singleRePath, singleReHeader, 'utf8');
+        const singleReUri = vscode.Uri.file(singleRePath);
+
+        const getStepFilesStub = sandbox.stub(discoveryService, 'getStepFiles').resolves([singleReUri]);
+        const applyEditStub = sandbox.stub(vscode.workspace, 'applyEdit').callsFake(async (edit: vscode.WorkspaceEdit) => {
+            for (const [uri, edits] of edit.entries()) {
+                let text = fs.existsSync(uri.fsPath) ? fs.readFileSync(uri.fsPath, 'utf8') : '';
+                for (const te of edits) {
+                    text += te.newText;
+                }
+                fs.writeFileSync(uri.fsPath, text, 'utf8');
+            }
+            return true;
+        });
+        const openDocStub = sandbox.stub(vscode.workspace, 'openTextDocument').callsFake(async (uriOrPath: any) => {
+            const uri = typeof uriOrPath === 'string' ? vscode.Uri.file(uriOrPath) : (uriOrPath as vscode.Uri);
+            const content = fs.existsSync(uri.fsPath) ? fs.readFileSync(uri.fsPath, 'utf8') : '';
+            return createMockDoc(content, uri, 1, uri.fsPath.endsWith('.py') ? 'python' : 'feature');
+        });
+        sandbox.stub(vscode.window, 'showTextDocument').callsFake((async (doc: any) => ({
+            document: doc,
+            selection: new vscode.Selection(0, 0, 0, 0),
+            revealRange: () => undefined
+        })) as any);
+
+        const singleUriOut = await createStepDefinition('I pay £5.50', 'Given');
+        assert.strictEqual(singleUriOut?.toString(), singleReUri.toString());
+        fs.writeFileSync(singleRePath, replacePendingBodyWithPass(fs.readFileSync(singleRePath, 'utf8')), 'utf8');
+
+        // 2b. Batch generation under `re` via batchCreateStepDefinitions (remaining 11 re templates)
+        const batchRePath = path.join(stepsDir, 'batch_re_steps.py');
+        const batchReHeader = 'from behave import given, when, then, step, use_step_matcher\nuse_step_matcher("re")\n';
+        fs.writeFileSync(batchRePath, batchReHeader, 'utf8');
+        const batchReUri = vscode.Uri.file(batchRePath);
+        getStepFilesStub.resolves([batchReUri]);
+
+        const batchUriOut = await batchCreateStepDefinitions(
+            reTemplateCases.slice(1).map(c => ({ text: c.stepText, keyword: c.keyword }))
+        );
+        assert.strictEqual(batchUriOut?.toString(), batchReUri.toString());
+        fs.writeFileSync(batchRePath, replacePendingBodyWithPass(fs.readFileSync(batchRePath, 'utf8')), 'utf8');
+
+        // 2c. Extraction under `re` via StepRefactoringService.extractStep (including trailing literal $)
+        const extractRePath = path.join(stepsDir, 'extract_re_steps.py');
+        const extractReHeader = [
+            'from behave import given, when, then, step, use_step_matcher',
+            'use_step_matcher("re")',
+            '',
+            '@given(r"inner step one")',
+            'def step_inner_one(context):',
+            '    pass',
+            '',
+            '@given(r"inner step two")',
+            'def step_inner_two(context):',
+            '    pass',
+            ''
+        ].join('\n');
+        fs.writeFileSync(extractRePath, extractReHeader, 'utf8');
+        const extractReUri = vscode.Uri.file(extractRePath);
+
+        const cacheForExtract = new SymbolCache();
+        const graphForExtract = new WorkspaceGraph(cacheForExtract);
+        const refactoring = new StepRefactoringService(graphForExtract, cacheForExtract);
+        const extractFeatureUri = vscode.Uri.file(path.join(tempDir, 'tmp_extract.feature'));
+        const extractFeatureText = [
+            'Feature: Extract',
+            '  Scenario: Composite',
+            '    Given inner step one',
+            '    And inner step two'
+        ].join('\n');
+        const extractFeatureDoc = createMockDoc(extractFeatureText, extractFeatureUri, 1, 'feature');
+        const extractRange = new vscode.Range(2, 0, 3, '    And inner step two'.length);
+
+        const extractEdit = await refactoring.extractStep(
+            extractFeatureDoc,
+            extractRange,
+            'composite payment ends with $',
+            extractReUri
+        );
+        assert.ok(extractEdit, 'extractStep under re matcher must produce WorkspaceEdit');
+        const extractPyEdits = extractEdit.entries().find(e => e[0].toString() === extractReUri.toString());
+        assert.ok(extractPyEdits, 'extractStep must edit target Python file');
+        const extractedPySnippet = extractPyEdits[1][0].newText;
+        assert.ok(!extractedPySnippet.includes("r'^") && !extractedPySnippet.includes('$")') && !extractedPySnippet.includes("$')"));
+        fs.writeFileSync(extractRePath, extractReHeader + extractedPySnippet, 'utf8');
+
+        // 2d. Batch generation under `parse` and `cfparse`
+        const parsePath = path.join(stepsDir, 'parse_steps.py');
+        fs.writeFileSync(parsePath, 'from behave import given, when, then, step\n', 'utf8');
+        getStepFilesStub.resolves([vscode.Uri.file(parsePath)]);
+        await batchCreateStepDefinitions([
+            { text: 'parse customer "Dana" pays 42.50 $', keyword: 'Given' }
+        ]);
+        fs.writeFileSync(parsePath, replacePendingBodyWithPass(fs.readFileSync(parsePath, 'utf8')), 'utf8');
+
+        const cfparsePath = path.join(stepsDir, 'cfparse_steps.py');
+        fs.writeFileSync(
+            cfparsePath,
+            'from behave import given, when, then, step, use_step_matcher\nuse_step_matcher("cfparse")\n',
+            'utf8'
+        );
+        getStepFilesStub.resolves([vscode.Uri.file(cfparsePath)]);
+        await batchCreateStepDefinitions([
+            { text: 'cfparse user "Evan" adds 7 items for $', keyword: 'When' }
+        ]);
+        fs.writeFileSync(cfparsePath, replacePendingBodyWithPass(fs.readFileSync(cfparsePath, 'utf8')), 'utf8');
+
+        // Keep existing user file untouched check
+        const existingUserFilePath = path.join(stepsDir, 'existing_user_steps.py');
+        const existingUserContent = 'from behave import then\n\n@then("untouched user step")\ndef step_untouched(context):\n    pass\n';
+        fs.writeFileSync(existingUserFilePath, existingUserContent, 'utf8');
+
+        applyEditStub.restore();
+        openDocStub.restore();
+
+        if (!behavePython) {
+            return;
+        }
+
+        // 3. Execute ALL generated steps in real `python -m behave`
+        const validFeaturePath = path.join(projectDir, 'features', 'all_generated.feature');
+        const validFeatureLines = [
+            'Feature: Valid generated Behave steps',
+            '  Scenario: Exact matches for re, parse, cfparse, and extracted steps',
+            ...reTemplateCases.map(c => `    ${c.keyword} ${c.concreteText}`),
+            '    Given composite payment ends with $',
+            '    Given parse customer "Dana" pays 42.50 $',
+            '    When cfparse user "Evan" adds 7 items for $',
+            '    Then untouched user step',
+            ''
+        ];
+        fs.writeFileSync(validFeaturePath, validFeatureLines.join('\n'), 'utf8');
+
+        const passRun = runBehaveInProject(behavePython, projectDir, ['features/all_generated.feature']);
+        assert.strictEqual(
+            passRun.status,
+            0,
+            `Real behave must import and pass all generated steps.\nSTDOUT:\n${passRun.stdout}\nSTDERR:\n${passRun.stderr}`
+        );
+        assert.strictEqual(
+            fs.readFileSync(existingUserFilePath, 'utf8'),
+            existingUserContent,
+            'Existing user step file must remain untouched'
+        );
+
+        // 4. Verify boundary enforcement in real Behave: extra prefix or suffix must NOT match
+        const boundaryCases = [
+            { name: 'extra-prefix-gbp', step: 'Given extra prefix I pay £5.50' },
+            { name: 'extra-suffix-gbp', step: 'Given I pay £5.50 extra suffix' },
+            { name: 'extra-prefix-dollar', step: 'Given extra the currency symbol is $' },
+            { name: 'extra-suffix-dollar', step: 'Given the currency symbol is $ extra' },
+            { name: 'extra-suffix-extracted', step: 'Given composite payment ends with $ extra' }
+        ];
+        for (const bc of boundaryCases) {
+            const negRel = `features/neg_${bc.name}.feature`;
+            fs.writeFileSync(
+                path.join(projectDir, negRel),
+                `Feature: Boundary ${bc.name}\n  Scenario: Should not match\n    ${bc.step}\n`,
+                'utf8'
+            );
+            const negRun = runBehaveInProject(behavePython, projectDir, [negRel]);
+            assert.notStrictEqual(
+                negRun.status,
+                0,
+                `Boundary case ${bc.name} ("${bc.step}") must NOT match in real behave.\nSTDOUT:\n${negRun.stdout}`
+            );
+            assert.ok(
+                !/AssertionError|ValueError/i.test(`${negRun.stdout}\n${negRun.stderr}`),
+                `Boundary failure must be undefined step, not step registration crash:\n${negRun.stdout}\n${negRun.stderr}`
+            );
+        }
+    });
+
+    test('Scenario Outline empty cells, whitespace cells, escaped quotes, and missing columns are distinguished and handled safely across re, parse, and cfparse', async function () {
+        this.timeout(25_000);
+        const behavePython = resolveBehavePythonBinary();
+
+        const outlineFeatureText = [
+            'Feature: Outline empty values',
+            '  Scenario Outline: User login variations',
+            '    Given the user "<name>" logs in',
+            '    Examples: Standard and empty',
+            '      | name |',
+            '      | |',
+            '      | Alice |',
+            '      | Alice \\"Bob\\" |',
+            ''
+        ].join('\n');
+
+        // 1. Distinguish empty cell, whitespace-only cell, escaped quotes, and missing column in Outline analysis
+        const directAnalysis = analyzeOutlineStepForGeneration('the user "<name>" with "<missing>" logs in', [
+            { line: 6, cells: { name: '' } },
+            { line: 7, cells: { name: '   ' } },
+            { line: 8, cells: { name: 'Alice' } },
+            { line: 9, cells: { name: 'Alice \\"Bob\\"' } }
+        ]);
+        assert.strictEqual(directAnalysis.isOutline, true);
+        assert.strictEqual(directAnalysis.evaluatedRowCount, 4);
+        assert.strictEqual(directAnalysis.placeholders.name.hasEmptyValue, true);
+        assert.strictEqual(directAnalysis.placeholders.name.hasWhitespaceOnlyValue, true);
+        assert.strictEqual(directAnalysis.placeholders.name.hasNonEmptyValue, true);
+        assert.strictEqual(directAnalysis.placeholders.name.hasEscapedOrEmbeddedQuote, true);
+        assert.strictEqual(directAnalysis.placeholders.name.hasMissingColumn, false);
+        assert.deepStrictEqual(directAnalysis.placeholders.name.emptyRowLines, [6]);
+        assert.deepStrictEqual(directAnalysis.placeholders.name.whitespaceOnlyRowLines, [7]);
+        assert.strictEqual(directAnalysis.placeholders.missing.hasMissingColumn, true);
+        assert.strictEqual(directAnalysis.placeholders.missing.hasEmptyValue, false, 'Missing column must NOT be treated as empty');
+        assert.deepStrictEqual(directAnalysis.missingColumnPlaceholders, ['missing']);
+        assert.strictEqual(directAnalysis.unsupportedEmptyRows.length, 1);
+        assert.strictEqual(directAnalysis.unsupportedEmptyRows[0].line, 6);
+        assert.strictEqual(directAnalysis.unsupportedEmptyRows[0].placeholder, 'name');
+        assert.strictEqual(directAnalysis.unsupportedEmptyRows[0].renderedStepText, 'the user "" with "<missing>" logs in');
+
+        // Whitespace-only cell alone does NOT trigger unavailable converter warning in parse/cfparse
+        const whitespaceOnlyGen = buildGeneratedStepDefinition('the user "<name>" logs in', 'Given', {
+            matcherType: 'parse',
+            outlineExamples: [
+                { line: 6, cells: { name: '   ' } },
+                { line: 7, cells: { name: 'Alice' } }
+            ]
+        });
+        assert.strictEqual(whitespaceOnlyGen.requiresUnavailableConverter, undefined);
+        assert.strictEqual(whitespaceOnlyGen.pattern, 'the user "{name}" logs in');
+
+        // Missing column alone does NOT invent a default value or trigger empty-cell warning
+        const missingColGen = buildGeneratedStepDefinition('the user "<missing>" logs in', 'Given', {
+            matcherType: 'parse',
+            outlineExamples: [{ line: 6, cells: { other: 'val' } }]
+        });
+        assert.strictEqual(missingColGen.requiresUnavailableConverter, undefined);
+        assert.ok(!missingColGen.code.includes('=""'), 'Must never invent default parameter values');
+
+        // Full feature AST extraction for Outline examples
+        const extractedRows = await extractOutlineExampleRowsFromFeatureText(outlineFeatureText, 'the user "<name>" logs in');
+        assert.strictEqual(extractedRows.length, 3);
+        assert.strictEqual(extractedRows[0].cells.name, '');
+        assert.strictEqual(extractedRows[1].cells.name, 'Alice');
+        assert.strictEqual(extractedRows[2].cells.name, 'Alice \\"Bob\\"');
+
+        // 2. In `parse` / `cfparse`, built-in `{name}` does NOT match `""` in real Behave or TS SymbolCache
+        const parseHeader = 'from behave import given, when, then, step\n';
+        const parsePath = path.join(tempDir, 'outline_parse_empty_check.py');
+        const parseGen = buildGeneratedStepDefinition('the user "<name>" logs in', 'Given', {
+            existingContent: parseHeader,
+            outlineExamples: extractedRows
+        });
+        assert.strictEqual(parseGen.requiresUnavailableConverter, true);
+        assert.strictEqual(parseGen.unsupportedEmptyOutlineRows?.length, 1);
+        assert.ok(parseGen.warnings?.[0]?.includes('<name>'));
+        assert.ok(parseGen.previewCode?.includes('register_type'));
+        assert.ok(!parseGen.code.includes('=""'), 'Must not invent default parameter values in generated signature');
+
+        // cfparse without registered empty converter also reports requiresUnavailableConverter + preview
+        const cfparseGen = buildGeneratedStepDefinition('the user "<name>" logs in', 'Given', {
+            matcherType: 'cfparse',
+            outlineExamples: extractedRows
+        });
+        assert.strictEqual(cfparseGen.requiresUnavailableConverter, true);
+        assert.ok(cfparseGen.warnings?.[0]?.includes('cfparse'));
+
+        // Rendered empty string in parse generates literal `""` that coexists without ambiguity
+        const renderedEmptyParseGen = buildGeneratedStepDefinition('the user "" logs in', 'Given', {
+            existingContent: parseHeader
+        });
+        assert.strictEqual(renderedEmptyParseGen.pattern, 'the user "" logs in');
+
+        fs.writeFileSync(parsePath, `${parseHeader}\n${replacePendingBodyWithPass(parseGen.code)}`, 'utf8');
+        const parseCache = new SymbolCache();
+        (parseCache as unknown as { isInitialized: boolean }).isInitialized = true;
+        await parseCache.updateFile(vscode.Uri.file(parsePath));
+
+        const emptyInParse = await parseCache.resolveStep('the user "" logs in', 'given');
+        assert.strictEqual(
+            emptyInParse.status,
+            'undefined',
+            'parse `{name}` requires >= 1 char and must NOT falsely resolve empty quoted string ""'
+        );
+        const spacesInParse = await parseCache.resolveStep('the user "   " logs in', 'given');
+        assert.strictEqual(spacesInParse.status, 'resolved', 'Whitespace-only quoted value "   " has length >= 1 and resolves in parse');
+
+        // Coexistence check in TS SymbolCache: `{name}` + literal `""` must NOT be ambiguous
+        const parseCoexistPath = path.join(tempDir, 'outline_parse_coexist.py');
+        const renderedEmptyForCoexist = buildGeneratedStepDefinition('the user "" logs in', 'Given', {
+            existingContent: `${parseHeader}\n${parseGen.code}`
+        });
+        fs.writeFileSync(
+            parseCoexistPath,
+            `${parseHeader}\n${replacePendingBodyWithPass(parseGen.code)}\n${replacePendingBodyWithPass(renderedEmptyForCoexist.code)}`,
+            'utf8'
+        );
+        const coexistCache = new SymbolCache();
+        (coexistCache as unknown as { isInitialized: boolean }).isInitialized = true;
+        await coexistCache.updateFile(vscode.Uri.file(parseCoexistPath));
+        assert.strictEqual((await coexistCache.resolveStep('the user "" logs in', 'given')).status, 'resolved');
+        assert.strictEqual((await coexistCache.resolveStep('the user "Alice" logs in', 'given')).status, 'resolved');
+        assert.strictEqual((await coexistCache.resolveStep('the user "Alice \\"Bob\\"" logs in', 'given')).status, 'resolved');
+
+        // Rendered empty string in `re` alongside an existing non-empty neighbor must stay literal to avoid ambiguity
+        const reNeighborContent = [
+            'from behave import given, use_step_matcher',
+            'use_step_matcher("re")',
+            '@given(r\'the user "(?P<name>[^"]+)" logs in\')',
+            'def existing_non_empty(context, name):',
+            '    pass',
+            ''
+        ].join('\n');
+        const renderedEmptyReWithNeighbor = buildGeneratedStepDefinition('the user "" logs in', 'Given', {
+            matcherType: 're',
+            existingContent: reNeighborContent
+        });
+        assert.strictEqual(
+            renderedEmptyReWithNeighbor.pattern,
+            'the user "" logs in',
+            'Must keep literal "" under re when a neighbor already matches non-empty quoted values to avoid ambiguity'
+        );
+
+        // 3. Under `parse` with an empty Outline cell and no custom converter, createStepDefinition and batchCreateStepDefinitions must warn BEFORE writing code
+        const parseFeaturePath = path.join(tempDir, 'warn_outline.feature');
+        fs.writeFileSync(parseFeaturePath, outlineFeatureText, 'utf8');
+        const parseStepsPath = path.join(tempDir, 'warn_parse_steps.py');
+        fs.writeFileSync(parseStepsPath, parseHeader, 'utf8');
+        const parseFeatureUri = vscode.Uri.file(parseFeaturePath);
+        const parseStepsUri = vscode.Uri.file(parseStepsPath);
+
+        sandbox.stub(discoveryService, 'getStepFiles').resolves([parseStepsUri]);
+        const applySpy = sandbox.stub(vscode.workspace, 'applyEdit').resolves(true);
+        const warnStub = sandbox.stub(vscode.window, 'showWarningMessage').resolves('Cancel' as any);
+
+        const cancelledOut = await createStepDefinition('the user "<name>" logs in', 'Given', parseFeatureUri);
+        assert.strictEqual(cancelledOut, undefined, 'Cancelling empty-outline converter warning must abort cleanly');
+        assert.strictEqual(warnStub.calledOnce, true, 'Must warn about unsupported empty Outline row before writing parse definition');
+        assert.ok(String(warnStub.firstCall.args[0]).includes('Preview:'), 'Warning must include a preview');
+        assert.strictEqual(applySpy.called, false, 'Must not write code when user cancels empty-outline warning');
+
+        const cancelledBatch = await batchCreateStepDefinitions(
+            [{ text: 'the user "<name>" logs in', keyword: 'Given' }],
+            parseFeatureUri
+        );
+        assert.strictEqual(cancelledBatch, undefined, 'Cancelling batch empty-outline converter warning must abort cleanly');
+        assert.strictEqual(warnStub.callCount, 2, 'Batch generation must also warn before writing unsupported empty Outline row');
+        assert.strictEqual(applySpy.called, false);
+
+        // 4. Real Behave execution across `re`, `parse` with registered converter, `cfparse` with registered converter, and `parse` coexistence
+        if (behavePython) {
+            // 4a. `re` matcher: empty, normal, escaped quotes + neighboring step with zero ambiguity
+            const reProjectDir = path.join(tempDir, 'behave-outline-re');
+            const reStepsDir = path.join(reProjectDir, 'features', 'steps');
+            fs.mkdirSync(reStepsDir, { recursive: true });
+            const reFeaturePath = path.join(reProjectDir, 'features', 'outline_empty.feature');
+            fs.writeFileSync(reFeaturePath, outlineFeatureText, 'utf8');
+            const reStepsPath = path.join(reStepsDir, 'steps_re.py');
+            const reHeader = [
+                'from behave import given, when, then, step, use_step_matcher',
+                'use_step_matcher("re")',
+                '',
+                '@given(r\'the admin "(?P<role>[^"]+)" logs in\')',
+                'def step_neighbor_admin(context, role):',
+                '    pass',
+                ''
+            ].join('\n');
+            fs.writeFileSync(reStepsPath, reHeader, 'utf8');
+
+            const reStepsUri = vscode.Uri.file(reStepsPath);
+            (discoveryService.getStepFiles as sinon.SinonStub).resolves([reStepsUri]);
+            warnStub.resetHistory();
+            applySpy.callsFake(async (edit: vscode.WorkspaceEdit) => {
+                for (const [uri, edits] of edit.entries()) {
+                    let content = fs.readFileSync(uri.fsPath, 'utf8');
+                    for (const te of edits) {
+                        content += te.newText;
+                    }
+                    fs.writeFileSync(uri.fsPath, content, 'utf8');
+                }
+                return true;
+            });
+            sandbox.stub(vscode.workspace, 'openTextDocument').callsFake(async (uriOrPath: any) => {
+                const uri = typeof uriOrPath === 'string' ? vscode.Uri.file(uriOrPath) : (uriOrPath as vscode.Uri);
+                return createMockDoc(fs.readFileSync(uri.fsPath, 'utf8'), uri, 1, 'python');
+            });
+            sandbox.stub(vscode.window, 'showTextDocument').callsFake((async (doc: any) => ({
+                document: doc,
+                selection: new vscode.Selection(0, 0, 0, 0),
+                revealRange: () => undefined
+            })) as any);
+
+            const reCreated = await createStepDefinition('the user "<name>" logs in', 'Given', vscode.Uri.file(reFeaturePath));
+            assert.strictEqual(reCreated?.toString(), reStepsUri.toString());
+            assert.strictEqual(warnStub.called, false, 're matcher natively supports empty + escaped quotes without needing a converter warning');
+            fs.writeFileSync(reStepsPath, replacePendingBodyWithPass(fs.readFileSync(reStepsPath, 'utf8')), 'utf8');
+
+            const reRun = runBehaveInProject(behavePython, reProjectDir, ['features/outline_empty.feature']);
+            assert.strictEqual(
+                reRun.status,
+                0,
+                `Real behave (re) must pass empty, normal, and escaped-quote outline rows.\nSTDOUT:\n${reRun.stdout}\nSTDERR:\n${reRun.stderr}`
+            );
+
+            // 4b. `parse` and `cfparse` with a registered empty-capable custom converter resolve all 3 rows natively in real Behave
+            for (const mType of ['parse', 'cfparse'] as const) {
+                const convDir = path.join(tempDir, `behave-outline-${mType}-conv`);
+                const convStepsDir = path.join(convDir, 'features', 'steps');
+                fs.mkdirSync(convStepsDir, { recursive: true });
+                const convFeaturePath = path.join(convDir, 'features', 'outline_empty.feature');
+                fs.writeFileSync(convFeaturePath, outlineFeatureText, 'utf8');
+
+                const convStepsPath = path.join(convStepsDir, `steps_${mType}.py`);
+                const convHeader = [
+                    'import parse',
+                    'from behave import given, register_type, use_step_matcher',
+                    `use_step_matcher("${mType}")`,
+                    '',
+                    '@parse.with_pattern(r\'(?:[^"\\\\]|\\\\.)*\')',
+                    'def parse_nullable_quoted(text):',
+                    '    return text',
+                    '',
+                    'register_type(NullableQuoted=parse_nullable_quoted)',
+                    '',
+                    '@given(u\'the admin "{role}" logs in\')',
+                    'def step_neighbor_admin(context, role):',
+                    '    pass',
+                    ''
+                ].join('\n');
+                fs.writeFileSync(convStepsPath, convHeader, 'utf8');
+
+                const convStepsUri = vscode.Uri.file(convStepsPath);
+                (discoveryService.getStepFiles as sinon.SinonStub).resolves([convStepsUri]);
+                warnStub.resetHistory();
+
+                const convCreated = await createStepDefinition(
+                    'the user "<name>" logs in',
+                    'Given',
+                    vscode.Uri.file(convFeaturePath)
+                );
+                assert.strictEqual(convCreated?.toString(), convStepsUri.toString());
+                assert.strictEqual(warnStub.called, false, `${mType} with registered NullableQuoted must generate without warning`);
+                const convWritten = fs.readFileSync(convStepsPath, 'utf8');
+                assert.ok(convWritten.includes('{name:NullableQuoted}'), `${mType} must use registered NullableQuoted converter`);
+                fs.writeFileSync(convStepsPath, replacePendingBodyWithPass(convWritten), 'utf8');
+
+                const convRun = runBehaveInProject(behavePython, convDir, ['features/outline_empty.feature']);
+                assert.strictEqual(
+                    convRun.status,
+                    0,
+                    `Real behave (${mType} + NullableQuoted) must pass all outline rows.\nSTDOUT:\n${convRun.stdout}\nSTDERR:\n${convRun.stderr}`
+                );
+            }
+
+            // 4c. `parse` without custom converter: generated `{name}` + rendered `""` coexist cleanly in real Behave
+            const parseLiveDir = path.join(tempDir, 'behave-outline-parse-coexist');
+            const parseLiveStepsDir = path.join(parseLiveDir, 'features', 'steps');
+            fs.mkdirSync(parseLiveStepsDir, { recursive: true });
+            fs.writeFileSync(path.join(parseLiveDir, 'features', 'outline_empty.feature'), outlineFeatureText, 'utf8');
+            fs.writeFileSync(
+                path.join(parseLiveStepsDir, 'steps.py'),
+                `${parseHeader}\n${replacePendingBodyWithPass(parseGen.code)}\n${replacePendingBodyWithPass(renderedEmptyForCoexist.code)}`,
+                'utf8'
+            );
+            const parseLiveRun = runBehaveInProject(behavePython, parseLiveDir, ['features/outline_empty.feature']);
+            assert.strictEqual(
+                parseLiveRun.status,
+                0,
+                `Real behave (parse {name} + literal "") must pass all rows without ambiguity.\nSTDOUT:\n${parseLiveRun.stdout}\nSTDERR:\n${parseLiveRun.stderr}`
+            );
+        }
     });
 });

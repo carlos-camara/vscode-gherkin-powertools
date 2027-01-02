@@ -1,5 +1,10 @@
 import * as vscode from 'vscode';
 import { ResourceIdentity } from '../utils/resourceIdentity';
+import { redactCommandLogText } from '../utils/secretRedaction';
+import {
+    HistoricalExecutionIdentitySnapshot,
+    freezeHistoricalIdentitySnapshot
+} from '../frameworks/identities';
 import {
     ExecutionError,
     ExecutionMemoryBudgetSnapshot,
@@ -69,6 +74,8 @@ export interface ExecutionStoreResourceCounts {
     readonly scenarioIndexByRun: number;
     readonly scenarioByTestItemId: number;
     readonly lastSelectionByRun: number;
+    readonly activeEventOverheadEntries: number;
+    readonly activeEventOverheadBytes: number;
     readonly approxRetainedBytes: number;
     readonly approxRetainedRecords: number;
     readonly evictedCompletedRuns: number;
@@ -107,12 +114,15 @@ export class ExecutionResultStore implements vscode.Disposable {
     private readonly scenarioIndexByRun = new Map<string, Map<string, ScenarioExecution>>();
     private readonly scenarioByTestItemId = new Map<string, Map<string, ScenarioExecution>>();
     private readonly lastSelectionByRun = new Map<string, { scenarioId?: string; exampleId?: string; stepId?: string }>();
+    private readonly activeEventOverheadBytesByRun = new Map<string, number>();
     private sequenceCounter = 0;
     private evictedCompletedRuns = 0;
     private approxRetainedBytes = 0;
     private approxRetainedRecords = 0;
     private approxTrimmableBytes = 0;
     private approxLateDiagnosticRecords = 0;
+    private suppressChangeNotifications = false;
+    private pendingBatchChange: ExecutionStoreChangeEvent | undefined;
 
     private selection: ExecutionSelectionState = {
         runId: undefined,
@@ -139,6 +149,123 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.maxErrorTextChars = Math.max(256, options.maxErrorTextChars ?? DEFAULT_MAX_ERROR_TEXT_CHARS);
         this.maxTotalRetainedBytes = Math.max(2048, options.maxTotalRetainedBytes ?? DEFAULT_MAX_TOTAL_RETAINED_BYTES);
         this.maxTotalRetainedRecords = Math.max(10, options.maxTotalRetainedRecords ?? DEFAULT_MAX_TOTAL_RETAINED_RECORDS);
+    }
+
+    /**
+     * Emits a store change notification immediately unless currently batching
+     * non-terminal events inside `applyEventBatch`. Terminal transitions and
+     * `run_added`/`history_cleared` always flush immediately so observers never
+     * miss authoritative lifecycle boundaries.
+     */
+    private emitStoreChange(change: ExecutionStoreChangeEvent): void {
+        if (!this.suppressChangeNotifications) {
+            this._onDidChange.fire(change);
+            return;
+        }
+        if (
+            change.kind === 'run_added' ||
+            change.kind === 'history_cleared' ||
+            change.isTerminalTransition
+        ) {
+            this.pendingBatchChange = undefined;
+            this._onDidChange.fire(change);
+            return;
+        }
+        if (!this.pendingBatchChange) {
+            this.pendingBatchChange = change;
+            return;
+        }
+        if (
+            this.pendingBatchChange.kind === 'run_updated' &&
+            change.kind === 'run_updated' &&
+            this.pendingBatchChange.runId === change.runId &&
+            this.pendingBatchChange.reason === 'output_appended' &&
+            change.reason === 'output_appended' &&
+            this.pendingBatchChange.outputIncrementalSafe &&
+            change.outputIncrementalSafe &&
+            this.pendingBatchChange.outputDelta !== undefined &&
+            change.outputDelta !== undefined &&
+            (this.pendingBatchChange.scenarioId === undefined ||
+                change.scenarioId === undefined ||
+                this.pendingBatchChange.scenarioId === change.scenarioId)
+        ) {
+            this.pendingBatchChange = {
+                kind: 'run_updated',
+                runId: change.runId,
+                reason: 'output_appended',
+                scenarioId: change.scenarioId ?? this.pendingBatchChange.scenarioId,
+                outputDelta: this.pendingBatchChange.outputDelta + change.outputDelta,
+                outputIncrementalSafe: true
+            };
+            return;
+        }
+        this.pendingBatchChange = {
+            kind: 'run_updated',
+            runId: change.runId ?? this.pendingBatchChange.runId
+        };
+    }
+
+    /**
+     * Applies a batch of normalized execution events sequentially using identical
+     * state-machine rules as `applyEvent`, while coalescing redundant non-terminal
+     * `onDidChange` notifications into at most one trailing notification per batch.
+     * Essential lifecycle boundaries (`run_added`, terminal run transitions) always
+     * flush immediately.
+     */
+    public applyEventBatch(events: readonly NormalizedExecutionEvent[]): void {
+        if (this.disposed || events.length === 0) {
+            return;
+        }
+        if (events.length === 1) {
+            this.applyEvent(events[0]);
+            return;
+        }
+        const wasSuppressed = this.suppressChangeNotifications;
+        this.suppressChangeNotifications = true;
+        try {
+            for (const event of events) {
+                if (this.disposed) {
+                    break;
+                }
+                this.applyEvent(event);
+            }
+        } finally {
+            this.suppressChangeNotifications = wasSuppressed;
+            if (!wasSuppressed && !this.disposed && this.pendingBatchChange) {
+                const pending = this.pendingBatchChange;
+                this.pendingBatchChange = undefined;
+                this._onDidChange.fire(pending);
+            }
+        }
+    }
+
+    /**
+     * Updates the estimated active-event/streaming buffer byte footprint held by
+     * an external adapter for an in-flight run so it is accounted for under the
+     * shared global memory budget and automatically cleared on terminal completion.
+     */
+    public updateActiveEventOverhead(runId: string, bytes: number): void {
+        if (this.disposed || !runId) {
+            return;
+        }
+        const run = this.runsById.get(runId);
+        const normalizedBytes =
+            run && !isTerminalRunStatus(run.status) && Number.isFinite(bytes) && bytes > 0
+                ? Math.floor(bytes)
+                : 0;
+        const prev = this.activeEventOverheadBytesByRun.get(runId) ?? 0;
+        if (normalizedBytes === 0) {
+            this.activeEventOverheadBytesByRun.delete(runId);
+        } else {
+            this.activeEventOverheadBytesByRun.set(runId, normalizedBytes);
+        }
+        const delta = normalizedBytes - prev;
+        if (delta !== 0) {
+            this.approxRetainedBytes = Math.max(0, this.approxRetainedBytes + delta);
+            if (delta > 0) {
+                this.enforceGlobalMemoryBudget(runId);
+            }
+        }
     }
 
     public applyEvent(event: NormalizedExecutionEvent): void {
@@ -211,7 +338,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 this.scenarioIndexByRun.set(run.id, new Map());
                 this.scenarioByTestItemId.set(run.id, new Map());
                 this.runOrder.unshift(run.id);
-                this.approxRetainedBytes += 512;
+                this.approxRetainedBytes += 512 + this.estimateSourceSnapshotsBytes(run.sourceSnapshots);
                 this.enforceGlobalMemoryBudget(run.id);
 
                 // Automatically focus the newly started run on Overview unless the user is actively viewing another active run
@@ -229,7 +356,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                     this._onDidChangeSelection.fire({ ...this.selection });
                 }
 
-                this._onDidChange.fire({ kind: 'run_added', runId: run.id });
+                this.emitStoreChange({ kind: 'run_added', runId: run.id });
                 return;
             }
 
@@ -253,7 +380,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                     });
                     if (updated.frameworkVersion) {
                         run.fingerprint = updated;
-                        this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                        this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                     }
                 }
                 return;
@@ -274,7 +401,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                         attemptedStatus: 'pending',
                         reason: `Ignored late scenario_enqueued after run reached terminal status '${run.status}'.`
                     });
-                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                     return;
                 }
                 const scenarioMap = this.scenarioIndexByRun.get(run.id)!;
@@ -283,9 +410,16 @@ export class ExecutionResultStore implements vscode.Disposable {
                     return; // Duplicate enqueue ignored
                 }
                 if (event.scenario.testItemId && itemIdMap.has(event.scenario.testItemId)) {
-                    // Alias alternate ID to existing leaf entry so outline rows / scenarios are counted once
-                    scenarioMap.set(event.scenario.id, itemIdMap.get(event.scenario.testItemId)!);
-                    return;
+                    const existingByItem = itemIdMap.get(event.scenario.testItemId)!;
+                    if (
+                        !event.scenario.runtimeNodeId ||
+                        !existingByItem.runtimeNodeId ||
+                        existingByItem.runtimeNodeId === event.scenario.runtimeNodeId
+                    ) {
+                        // Alias alternate ID to existing leaf entry so outline rows / scenarios are counted once
+                        scenarioMap.set(event.scenario.id, existingByItem);
+                        return;
+                    }
                 }
                 const scenario: ScenarioExecution = {
                     id: event.scenario.id,
@@ -311,6 +445,12 @@ export class ExecutionResultStore implements vscode.Disposable {
                     isOutlineExample: event.scenario.isOutlineExample,
                     tags: event.scenario.tags ? Object.freeze([...event.scenario.tags]) as string[] : undefined,
                     line: event.scenario.line,
+                    ...(event.scenario.runtimeNodeId ? { runtimeNodeId: event.scenario.runtimeNodeId } : {}),
+                    ...(event.scenario.customParameterId ? { customParameterId: event.scenario.customParameterId } : {}),
+                    ...(event.scenario.bindingName ? { bindingName: event.scenario.bindingName } : {}),
+                    ...(event.scenario.executionIdentity
+                        ? { executionIdentity: freezeHistoricalIdentitySnapshot(event.scenario.executionIdentity) }
+                        : {}),
                     status: 'pending',
                     steps: [],
                     output: '',
@@ -322,9 +462,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     itemIdMap.set(scenario.testItemId, scenario);
                 }
                 this.approxRetainedRecords += 1;
-                this.approxRetainedBytes += 256;
+                this.approxRetainedBytes += this.estimateScenarioMetadataBytes(scenario) + (scenario.testItemId ? 96 : 48);
                 this.enforceGlobalMemoryBudget(run.id);
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                 return;
             }
 
@@ -343,7 +483,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                         attemptedStatus: 'running',
                         reason: `Ignored late scenario_started after run reached terminal status '${run.status}'.`
                     });
-                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                     return;
                 }
                 const scenario = this.getOrCreateScenario(run, {
@@ -366,8 +506,25 @@ export class ExecutionResultStore implements vscode.Disposable {
                     exampleValues: event.exampleValues,
                     isOutlineExample: Boolean(event.isOutlineExample),
                     tags: event.tags,
-                    line: event.line
+                    line: event.line,
+                    runtimeNodeId: event.runtimeNodeId,
+                    customParameterId: event.customParameterId,
+                    bindingName: event.bindingName,
+                    executionIdentity: event.executionIdentity
                 });
+                if (event.runtimeNodeId && !scenario.runtimeNodeId) {
+                    scenario.runtimeNodeId = event.runtimeNodeId;
+                }
+                if (event.customParameterId && !scenario.customParameterId) {
+                    scenario.customParameterId = event.customParameterId;
+                }
+                if (event.bindingName && !scenario.bindingName) {
+                    scenario.bindingName = event.bindingName;
+                }
+                if (event.executionIdentity && !scenario.executionIdentity) {
+                    (scenario as { executionIdentity?: HistoricalExecutionIdentitySnapshot }).executionIdentity =
+                        freezeHistoricalIdentitySnapshot(event.executionIdentity);
+                }
                 if (
                     event.outlineScenarioId &&
                     event.outlineScenarioId !== scenario.id &&
@@ -399,7 +556,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (event.timestamp !== undefined && scenario.startTime === undefined) {
                     scenario.startTime = event.timestamp;
                 }
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                 return;
             }
 
@@ -461,6 +618,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                         if (event.timestamp !== undefined && existing.startTime === undefined) {
                             existing.startTime = event.timestamp;
                         }
+                        const wasUnknownOrigin = existing.origin === 'unknown';
+                        if (event.origin && (!existing.origin || (wasUnknownOrigin && event.origin !== 'unknown'))) {
+                            existing.origin = event.origin;
+                        }
+                        if (event.isBackground !== undefined && (existing.isBackground === undefined || wasUnknownOrigin)) {
+                            existing.isBackground = event.isBackground;
+                        }
                     } else if (isTerminalStepStatus(existing.status)) {
                         this.recordLateDiagnostic(run, {
                             timestamp: event.timestamp ?? Date.now(),
@@ -487,10 +651,10 @@ export class ExecutionResultStore implements vscode.Disposable {
                         isBackground: event.isBackground
                     };
                     scenario.steps.push(step);
-                    this.approxRetainedBytes += 128;
+                    this.approxRetainedBytes += this.estimateStepMetadataBytes(step);
                     this.approxRetainedRecords += 1;
                 }
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                 return;
             }
 
@@ -587,6 +751,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (validEventDur !== undefined) {
                         existing.durationMs = validEventDur;
                         existing.timingSource = event.timingSource ?? 'framework';
+                    } else if (event.timingSource === 'unavailable') {
+                        existing.durationMs = undefined;
+                        existing.timingSource = 'unavailable';
                     } else {
                         const observedDur = computeObservedElapsedMs(existing.startTime, existing.endTime);
                         if (observedDur !== undefined) {
@@ -612,10 +779,11 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (event.implementationPattern) {
                         existing.implementationPattern = event.implementationPattern;
                     }
-                    if (event.origin && !existing.origin) {
+                    const wasUnknownOrigin = existing.origin === 'unknown';
+                    if (event.origin && (!existing.origin || (wasUnknownOrigin && event.origin !== 'unknown'))) {
                         existing.origin = event.origin;
                     }
-                    if (event.isBackground !== undefined && existing.isBackground === undefined) {
+                    if (event.isBackground !== undefined && (existing.isBackground === undefined || wasUnknownOrigin)) {
                         existing.isBackground = event.isBackground;
                     }
                     const sanitizedError = this.boundExecutionError(sanitizeExecutionError(event.error));
@@ -650,6 +818,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (validEventDur !== undefined) {
                         computedDuration = validEventDur;
                         stepTimingSource = event.timingSource ?? 'framework';
+                    } else if (event.timingSource === 'unavailable') {
+                        computedDuration = undefined;
+                        stepTimingSource = 'unavailable';
                     } else {
                         const observedDur = computeObservedElapsedMs(event.startTime, event.endTime);
                         if (observedDur !== undefined) {
@@ -688,7 +859,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                     scenario.steps.push(step);
                     const addedStepOutBytes = (boundedStepOut?.value.length ?? 0) * 2;
                     this.approxRetainedRecords += 1;
-                    this.approxRetainedBytes += 128 + addedStepOutBytes + this.estimateErrorBytes(sanitizedError);
+                    this.approxRetainedBytes += this.estimateStepMetadataBytes(step) + addedStepOutBytes + this.estimateErrorBytes(sanitizedError);
                     this.approxTrimmableBytes += addedStepOutBytes;
                 }
 
@@ -711,7 +882,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 }
 
                 this.enforceGlobalMemoryBudget(run.id);
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                 return;
             }
 
@@ -778,6 +949,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (validScEventDur !== undefined) {
                     scenario.durationMs = validScEventDur;
                     scenario.timingSource = event.timingSource ?? 'observed';
+                } else if (event.timingSource === 'unavailable') {
+                    scenario.durationMs = undefined;
+                    scenario.timingSource = 'unavailable';
                 } else if ((nextStatus === 'skipped' || nextStatus === 'not_executed') && scenario.steps.length === 0) {
                     scenario.durationMs = undefined;
                     scenario.timingSource = 'unavailable';
@@ -807,6 +981,15 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (event.skipReason) {
                     scenario.skipReason = event.skipReason;
                 }
+                if (event.outcomeAnnotation) {
+                    scenario.outcomeAnnotation = event.outcomeAnnotation;
+                }
+                if (event.failurePhase) {
+                    scenario.failurePhase = event.failurePhase;
+                }
+                if (event.failureOrigin) {
+                    scenario.failureOrigin = event.failureOrigin;
+                }
                 if (event.timingComplete !== undefined) {
                     scenario.timingComplete = event.timingComplete;
                 } else if (
@@ -823,7 +1006,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 this.finalizeScenarioChildren(scenario, nextStatus, event.endTime, sanitizedScError);
                 this.enforceGlobalMemoryBudget(run.id);
 
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.emitStoreChange({ kind: 'run_updated', runId: run.id });
                 return;
             }
 
@@ -832,12 +1015,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run || !event.text) {
                     return;
                 }
+                const safeText = redactCommandLogText(event.text);
                 const wasRunTruncated = Boolean(run.outputTruncated);
                 const wasRunTrimmed = Boolean(run.memoryTrimmed);
                 const prevRunOutLen = run.output.length;
                 const runNext = this.appendBounded(
                     run.output,
-                    event.text,
+                    safeText,
                     this.maxRunOutputChars,
                     run.outputOmittedChars ?? 0,
                     Boolean(run.outputTruncated)
@@ -861,7 +1045,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                         const prevScOutLen = scenario.output.length;
                         const scNext = this.appendBounded(
                             scenario.output,
-                            event.text,
+                            safeText,
                             this.maxScenarioOutputChars,
                             scenario.outputOmittedChars ?? 0,
                             Boolean(scenario.outputTruncated)
@@ -886,12 +1070,12 @@ export class ExecutionResultStore implements vscode.Disposable {
                     !wasRunTrimmed &&
                     !run.memoryTrimmed &&
                     !scenarioOutputTruncatedNow;
-                this._onDidChange.fire({
+                this.emitStoreChange({
                     kind: 'run_updated',
                     runId: run.id,
                     reason: 'output_appended',
                     scenarioId: scenarioMatched ? event.scenarioId : undefined,
-                    outputDelta: incrementalSafe ? event.text : undefined,
+                    outputDelta: incrementalSafe ? safeText : undefined,
                     outputIncrementalSafe: incrementalSafe
                 });
                 return;
@@ -927,10 +1111,11 @@ export class ExecutionResultStore implements vscode.Disposable {
                     return;
                 }
                 const hasFailingScenario = run.scenarios.some(s => isFailureStatus(s.status));
+                const hasUnknownScenario = run.scenarios.some(s => s.status === 'unknown');
                 let derivedStatus: ExecutionRunStatus;
                 if (event.status && isTerminalRunStatus(event.status)) {
-                    if (event.status === 'passed' && (run.processError || hasFailingScenario)) {
-                        derivedStatus = run.processError ? 'errored' : 'failed';
+                    if (event.status === 'passed' && (run.processError || hasFailingScenario || hasUnknownScenario)) {
+                        derivedStatus = run.processError || (!hasFailingScenario && hasUnknownScenario) ? 'errored' : 'failed';
                         if (!isTerminalRunStatus(run.status)) {
                             this.recordLateDiagnostic(run, {
                                 timestamp: event.timestamp,
@@ -939,7 +1124,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                                 targetId: run.id,
                                 currentStatus: run.status,
                                 attemptedStatus: 'passed',
-                                reason: `Upgraded inconsistent run_finished ('passed') to '${derivedStatus}' to preserve recorded failure outcomes.`
+                                reason: `Upgraded inconsistent run_finished ('passed') to '${derivedStatus}' to preserve recorded failure or incomplete outcomes.`
                             });
                         }
                     } else {
@@ -949,6 +1134,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                     derivedStatus = 'errored';
                 } else if (hasFailingScenario) {
                     derivedStatus = 'failed';
+                } else if (hasUnknownScenario) {
+                    derivedStatus = 'errored';
                 } else {
                     derivedStatus = 'passed';
                 }
@@ -1005,6 +1192,9 @@ export class ExecutionResultStore implements vscode.Disposable {
     public getMemoryBudgetSnapshot(): ExecutionMemoryBudgetSnapshot {
         let retainedBytes = 0;
         let retainedRecords = 0;
+        let retainedIndexBytes = 0;
+        let retainedSnapshotBytes = 0;
+        let retainedActiveEventBytes = 0;
         let activeRuns = 0;
         let completedRuns = 0;
         let truncatedBuffers = 0;
@@ -1014,6 +1204,9 @@ export class ExecutionResultStore implements vscode.Disposable {
             const est = this.estimateRunMemory(run);
             retainedBytes += est.bytes;
             retainedRecords += est.records;
+            retainedIndexBytes += est.indexBytes;
+            retainedSnapshotBytes += est.snapshotBytes;
+            retainedActiveEventBytes += est.activeEventBytes;
             if (isTerminalRunStatus(run.status)) {
                 completedRuns++;
             } else {
@@ -1062,12 +1255,26 @@ export class ExecutionResultStore implements vscode.Disposable {
             completedRuns,
             evictedCompletedRuns: this.evictedCompletedRuns,
             truncatedBuffers,
-            memoryPressureActive
+            memoryPressureActive,
+            retainedIndexBytes,
+            retainedSnapshotBytes,
+            retainedActiveEventBytes
         };
     }
 
     public getSelection(): ExecutionSelectionState {
         return { ...this.selection };
+    }
+
+    private rememberRunSelection(
+        runId: string,
+        entry: { scenarioId?: string; exampleId?: string; stepId?: string }
+    ): void {
+        const hadEntry = this.lastSelectionByRun.has(runId);
+        this.lastSelectionByRun.set(runId, entry);
+        if (!hadEntry) {
+            this.approxRetainedBytes += 64;
+        }
     }
 
     private resolveScenarioInRun(run: ExecutionRun | undefined, targetId: string | undefined): ScenarioExecution | undefined {
@@ -1119,7 +1326,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 const candStep = stepId ?? this.selection.stepId;
                 nextStepId = matched && candStep && matched.steps.some(st => st.id === candStep) ? candStep : undefined;
             }
-            this.lastSelectionByRun.set(targetRun.id, {
+            this.rememberRunSelection(targetRun.id, {
                 scenarioId: nextScenarioId,
                 exampleId: nextExampleId,
                 stepId: nextStepId
@@ -1158,7 +1365,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
 
         if (activeRun) {
-            this.lastSelectionByRun.set(activeRun.id, {
+            this.rememberRunSelection(activeRun.id, {
                 scenarioId: nextScenarioId,
                 exampleId: nextExampleId,
                 stepId: nextStepId
@@ -1194,7 +1401,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
 
         if (activeRun) {
-            this.lastSelectionByRun.set(activeRun.id, {
+            this.rememberRunSelection(activeRun.id, {
                 scenarioId: nextScenarioId,
                 exampleId: nextExampleId,
                 stepId: nextStepId
@@ -1257,6 +1464,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 this.scenarioIndexByRun.delete(id);
                 this.scenarioByTestItemId.delete(id);
                 this.lastSelectionByRun.delete(id);
+                this.activeEventOverheadBytesByRun.delete(id);
                 this.runOrder.splice(i, 1);
                 removedCount++;
             }
@@ -1337,6 +1545,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 this.scenarioIndexByRun.delete(id);
                 this.scenarioByTestItemId.delete(id);
                 this.lastSelectionByRun.delete(id);
+                this.activeEventOverheadBytesByRun.delete(id);
                 this.runOrder.splice(i, 1);
                 removedCount++;
             }
@@ -1370,12 +1579,18 @@ export class ExecutionResultStore implements vscode.Disposable {
      * leak verification and resource recovery diagnostics.
      */
     public getInternalResourceCounts(): ExecutionStoreResourceCounts {
+        let activeEventOverheadBytes = 0;
+        for (const bytes of this.activeEventOverheadBytesByRun.values()) {
+            activeEventOverheadBytes += bytes;
+        }
         return Object.freeze({
             runsById: this.runsById.size,
             runOrder: this.runOrder.length,
             scenarioIndexByRun: this.scenarioIndexByRun.size,
             scenarioByTestItemId: this.scenarioByTestItemId.size,
             lastSelectionByRun: this.lastSelectionByRun.size,
+            activeEventOverheadEntries: this.activeEventOverheadBytesByRun.size,
+            activeEventOverheadBytes,
             approxRetainedBytes: this.approxRetainedBytes,
             approxRetainedRecords: this.approxRetainedRecords,
             evictedCompletedRuns: this.evictedCompletedRuns,
@@ -1389,6 +1604,8 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.scenarioIndexByRun.clear();
         this.scenarioByTestItemId.clear();
         this.lastSelectionByRun.clear();
+        this.activeEventOverheadBytesByRun.clear();
+        this.pendingBatchChange = undefined;
         this.runOrder.length = 0;
         this.evictedCompletedRuns = 0;
         this.approxRetainedBytes = 0;
@@ -1492,9 +1709,11 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
 
         run.status = outcome;
+        this.activeEventOverheadBytesByRun.delete(run.id);
         this.pruneCompletedRuns();
         this.enforceGlobalMemoryBudget(run.id);
-        this._onDidChange.fire({
+        this.syncAggregateMemoryCounters();
+        this.emitStoreChange({
             kind: 'run_updated',
             runId: run.id,
             reason: 'terminal',
@@ -1560,10 +1779,31 @@ export class ExecutionResultStore implements vscode.Disposable {
         if (run.lateDiagnostics.length >= MAX_LATE_DIAGNOSTICS_PER_RUN) {
             return;
         }
-        run.lateDiagnostics.push(diagnostic);
+        const rawBoundedError = diagnostic.error
+            ? this.boundExecutionError(sanitizeExecutionError(diagnostic.error))
+            : undefined;
+        const boundedError = rawBoundedError
+            ? {
+                ...rawBoundedError,
+                message: redactCommandLogText(rawBoundedError.message),
+                ...(rawBoundedError.stackTrace !== undefined
+                    ? { stackTrace: redactCommandLogText(rawBoundedError.stackTrace) }
+                    : {})
+            }
+            : undefined;
+        const boundedReason = diagnostic.reason.length > 512
+            ? `${diagnostic.reason.slice(0, 512)}…`
+            : diagnostic.reason;
+        const safeDiagnostic: LateExecutionDiagnostic = {
+            ...diagnostic,
+            reason: boundedReason,
+            ...(boundedError ? { error: boundedError } : { error: undefined })
+        };
+        run.lateDiagnostics.push(safeDiagnostic);
         this.approxRetainedRecords += 1;
         this.approxLateDiagnosticRecords += 1;
-        this.approxRetainedBytes += 128 + diagnostic.reason.length * 2 + this.estimateErrorBytes(diagnostic.error);
+        this.approxRetainedBytes += 128 + safeDiagnostic.reason.length * 2 + this.estimateErrorBytes(safeDiagnostic.error);
+        this.enforceGlobalMemoryBudget(run.id);
     }
 
     private getOrCreateScenario(
@@ -1589,6 +1829,10 @@ export class ExecutionResultStore implements vscode.Disposable {
             isOutlineExample: boolean;
             tags?: string[];
             line?: number;
+            runtimeNodeId?: string;
+            customParameterId?: string;
+            bindingName?: string;
+            executionIdentity?: HistoricalExecutionIdentitySnapshot;
         }
     ): ScenarioExecution {
         const scenarioMap = this.scenarioIndexByRun.get(run.id)!;
@@ -1599,7 +1843,10 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
         if (seed.testItemId) {
             const byItemId = itemIdMap.get(seed.testItemId);
-            if (byItemId) {
+            if (
+                byItemId &&
+                (!seed.runtimeNodeId || !byItemId.runtimeNodeId || byItemId.runtimeNodeId === seed.runtimeNodeId)
+            ) {
                 scenarioMap.set(seed.id, byItemId);
                 return byItemId;
             }
@@ -1626,8 +1873,14 @@ export class ExecutionResultStore implements vscode.Disposable {
             exampleColumns: seed.exampleColumns ? Object.freeze([...seed.exampleColumns]) as string[] : undefined,
             exampleValues: seed.exampleValues ? Object.freeze([...seed.exampleValues]) as string[] : undefined,
             isOutlineExample: seed.isOutlineExample,
+            ...(seed.runtimeNodeId ? { runtimeNodeId: seed.runtimeNodeId } : {}),
+            ...(seed.customParameterId ? { customParameterId: seed.customParameterId } : {}),
+            ...(seed.bindingName ? { bindingName: seed.bindingName } : {}),
             tags: seed.tags ? Object.freeze([...seed.tags]) as string[] : undefined,
             line: seed.line,
+            ...(seed.executionIdentity
+                ? { executionIdentity: freezeHistoricalIdentitySnapshot(seed.executionIdentity) }
+                : {}),
             status: 'pending',
             steps: [],
             output: '',
@@ -1639,7 +1892,7 @@ export class ExecutionResultStore implements vscode.Disposable {
             itemIdMap.set(scenario.testItemId, scenario);
         }
         this.approxRetainedRecords += 1;
-        this.approxRetainedBytes += 256;
+        this.approxRetainedBytes += this.estimateScenarioMetadataBytes(scenario) + (scenario.testItemId ? 96 : 48);
         this.enforceGlobalMemoryBudget(run.id);
         return scenario;
     }
@@ -1653,6 +1906,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.scenarioIndexByRun.delete(id);
         this.scenarioByTestItemId.delete(id);
         this.lastSelectionByRun.delete(id);
+        this.activeEventOverheadBytesByRun.delete(id);
         if (idx >= 0) {
             this.runOrder.splice(idx, 1);
         }
@@ -1714,14 +1968,90 @@ export class ExecutionResultStore implements vscode.Disposable {
         ) * 2 + 128;
     }
 
+    private estimateSourceSnapshotsBytes(
+        snapshots: Readonly<Record<string, SourceFileSnapshot>> | undefined
+    ): number {
+        if (!snapshots) {
+            return 0;
+        }
+        let bytes = 0;
+        for (const [uri, snap] of Object.entries(snapshots)) {
+            bytes += 96 + (uri.length + (snap.uri?.length ?? 0) + (snap.contentHash?.length ?? 0)) * 2;
+        }
+        return bytes;
+    }
+
+    private estimateScenarioMetadataBytes(sc: ScenarioExecution): number {
+        let chars =
+            (sc.exampleLabel?.length ?? 0) +
+            (sc.exampleRowValues?.length ?? 0) +
+            (sc.runtimeNodeId?.length ?? 0) +
+            (sc.customParameterId?.length ?? 0) +
+            (sc.bindingName?.length ?? 0) +
+            (sc.skipReason?.length ?? 0);
+        if (sc.exampleColumns) {
+            for (const col of sc.exampleColumns) {
+                chars += col.length;
+            }
+        }
+        if (sc.exampleValues) {
+            for (const val of sc.exampleValues) {
+                chars += val.length;
+            }
+        }
+        if (sc.tags) {
+            for (const tag of sc.tags) {
+                chars += tag.length;
+            }
+        }
+        if (sc.executionIdentity) {
+            chars +=
+                sc.executionIdentity.frameworkId.length +
+                sc.executionIdentity.logicalCaseId.length +
+                sc.executionIdentity.projectRootCanonicalUri.length +
+                (sc.executionIdentity.collectionNode?.runtimeNodeId?.length ?? 0) +
+                (sc.executionIdentity.displayTitle?.length ?? 0);
+        }
+        return 256 + chars * 2;
+    }
+
+    private estimateStepMetadataBytes(st: StepExecution): number {
+        const chars =
+            (st.text?.length ?? 0) +
+            (st.implementationName?.length ?? 0) +
+            (st.implementationPattern?.length ?? 0);
+        return 128 + chars * 2;
+    }
+
+    private estimateRunIndexBytes(runId: string): number {
+        const scIdxSize = this.scenarioIndexByRun.get(runId)?.size ?? 0;
+        const itemIdxSize = this.scenarioByTestItemId.get(runId)?.size ?? 0;
+        const selOverhead = this.lastSelectionByRun.has(runId) ? 64 : 0;
+        return (scIdxSize + itemIdxSize) * 48 + selOverhead;
+    }
+
     private estimateRunMemory(run: ExecutionRun): {
         bytes: number;
         records: number;
         trimmableBytes: number;
         lateDiagnosticRecords: number;
+        indexBytes: number;
+        snapshotBytes: number;
+        activeEventBytes: number;
     } {
         const runOutputBytes = run.output.length * 2;
-        let bytes = 512 + runOutputBytes + this.estimateErrorBytes(run.processError);
+        const snapshotBytes = this.estimateSourceSnapshotsBytes(run.sourceSnapshots);
+        const indexBytes = this.estimateRunIndexBytes(run.id);
+        const activeEventBytes = isTerminalRunStatus(run.status)
+            ? 0
+            : (this.activeEventOverheadBytesByRun.get(run.id) ?? 0);
+        let bytes =
+            512 +
+            runOutputBytes +
+            snapshotBytes +
+            indexBytes +
+            activeEventBytes +
+            this.estimateErrorBytes(run.processError);
         let trimmableBytes = runOutputBytes;
         let records = 0;
 
@@ -1729,12 +2059,12 @@ export class ExecutionResultStore implements vscode.Disposable {
             records++;
             const scOutputBytes = sc.output.length * 2;
             trimmableBytes += scOutputBytes;
-            bytes += 256 + scOutputBytes + this.estimateErrorBytes(sc.error);
+            bytes += this.estimateScenarioMetadataBytes(sc) + scOutputBytes + this.estimateErrorBytes(sc.error);
             for (const st of sc.steps) {
                 records++;
                 const stOutputBytes = (st.output?.length ?? 0) * 2;
                 trimmableBytes += stOutputBytes;
-                bytes += 128 + stOutputBytes + this.estimateErrorBytes(st.error);
+                bytes += this.estimateStepMetadataBytes(st) + stOutputBytes + this.estimateErrorBytes(st.error);
             }
         }
 
@@ -1747,7 +2077,15 @@ export class ExecutionResultStore implements vscode.Disposable {
             }
         }
 
-        return { bytes, records, trimmableBytes, lateDiagnosticRecords };
+        return {
+            bytes,
+            records,
+            trimmableBytes,
+            lateDiagnosticRecords,
+            indexBytes,
+            snapshotBytes,
+            activeEventBytes
+        };
     }
 
     private computeAggregateMemory(): {

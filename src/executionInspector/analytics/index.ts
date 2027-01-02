@@ -23,6 +23,7 @@ import {
     computeExecutionCounts,
     computeFeatureBreakdown,
     computePerformanceSummary,
+    computePytestOutcomeSummary,
     computeRunDurationMs,
     computeTagBreakdown,
     formatTimingProvenanceLabel,
@@ -32,6 +33,8 @@ import {
 import {
     buildDeduplicatedScenarioOutlineResults,
     computeFailureClusters,
+    extractSensitiveExampleValues,
+    redactSensitiveExampleValuesInText,
     redactSensitiveFailureText
 } from './grouping';
 import {
@@ -114,7 +117,7 @@ export function computeExecutionAvailability(
                 seenStepIds.add(st.id);
             }
             totalSteps++;
-            const validDur = sanitizeDurationMs(st.durationMs);
+            const validDur = st.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(st.durationMs);
             if (validDur !== undefined) {
                 measuredSteps++;
             }
@@ -225,8 +228,56 @@ export function computeExecutionAvailability(
 }
 
 /**
+ * Escapes inline Markdown and HTML metacharacters so untrusted text interpolated
+ * into prose headings or bullets cannot inject HTML, links, or formatting syntax.
+ */
+function escapeMarkdownInlineText(text: string): string {
+    return text
+        .replace(/\\/g, '\\\\')
+        .replace(/([`*_[\]()|~])/g, '\\$1')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+/**
+ * Redacts secrets/home paths, bounds to a single-line display label, and escapes
+ * Markdown/HTML characters for safe inline prose rendering.
+ */
+function formatMarkdownProseLabel(raw: unknown, maxChars: number, fallback: string): string {
+    const redacted = typeof raw === 'string' ? redactSensitiveFailureText(raw) : raw;
+    const bounded = formatBoundedDisplayLabel(redacted, maxChars, fallback);
+    return escapeMarkdownInlineText(bounded);
+}
+
+/**
+ * Redacts secrets/home paths, bounds to a single line, and wraps the result in
+ * a CommonMark inline code span using a backtick fence strictly longer than any
+ * backtick run inside the text to prevent code-span breakout.
+ */
+function formatMarkdownInlineCode(raw: unknown, maxChars: number, fallback: string): string {
+    const redacted = typeof raw === 'string' ? redactSensitiveFailureText(raw) : raw;
+    const bounded = formatBoundedDisplayLabel(redacted, maxChars, fallback);
+    const runs = bounded.match(/`+/g);
+    let maxRun = 0;
+    if (runs) {
+        for (const run of runs) {
+            if (run.length > maxRun) {
+                maxRun = run.length;
+            }
+        }
+    }
+    const fence = '`'.repeat(maxRun + 1);
+    const needsSpacePad =
+        bounded.startsWith('`') ||
+        bounded.endsWith('`') ||
+        (bounded.startsWith(' ') && bounded.endsWith(' ') && bounded.trim().length > 0);
+    return needsSpacePad ? `${fence} ${bounded} ${fence}` : `${fence}${bounded}${fence}`;
+}
+
+/**
  * Formats a clean Markdown execution summary suitable for PR comments or team chat,
- * using strictly real recorded execution metrics.
+ * using strictly real recorded execution metrics with privacy redaction and safe
+ * Markdown/HTML escaping on all dynamic fields.
  */
 export function formatExecutionSummaryMarkdown(
     run: ExecutionRun,
@@ -234,12 +285,17 @@ export function formatExecutionSummaryMarkdown(
 ): string {
     const counts = computeExecutionCounts(run);
     const perf = computePerformanceSummary(run, 5);
+    const pytestOutcomes = computePytestOutcomeSummary(run);
+    const stepCosts = computeCumulativeStepCosts(run, 5);
     const clusters = computeFailureClusters(run);
     const availability = computeExecutionAvailability(run);
-    const runName = formatBoundedDisplayLabel(run.name, 140, 'Unnamed Execution');
-    const frameworkName = formatBoundedDisplayLabel(run.framework, 64, 'Unknown');
-    const safeMode = formatBoundedDisplayLabel(run.mode, 24, 'run');
-    const safeWorkspace = run.workspaceName ? formatBoundedDisplayLabel(run.workspaceName, 80, '') : '';
+    const runName = formatMarkdownProseLabel(run.name, 140, 'Unnamed Execution');
+    const frameworkName = formatMarkdownProseLabel(run.framework, 64, 'Unknown');
+    const safeFrameworkVersion = run.fingerprint?.frameworkVersion
+        ? formatMarkdownProseLabel(run.fingerprint.frameworkVersion, 32, '')
+        : '';
+    const safeMode = formatMarkdownProseLabel(run.mode, 24, 'run');
+    const safeWorkspace = run.workspaceName ? formatMarkdownProseLabel(run.workspaceName, 80, '') : '';
     const statusText = `${getRunStatusSymbol(run.status)} ${getRunStatusLabel(run.status)}`;
     const passRate = counts.passRatePercent !== undefined
         ? `${counts.passRatePercent.toFixed(1)}%`
@@ -280,13 +336,23 @@ export function formatExecutionSummaryMarkdown(
     const lines: string[] = [
         `## Gherkin Execution Summary: Run #${run.sequenceNumber} (${runName})`,
         '',
-        `- **Status:** ${statusText} | **Framework:** ${frameworkName}${run.fingerprint?.frameworkVersion ? ` ${run.fingerprint.frameworkVersion}` : ''} (${safeMode})${safeWorkspace ? ` | **Workspace:** ${safeWorkspace}` : ''}`,
+        `- **Status:** ${statusText} | **Framework:** ${frameworkName}${safeFrameworkVersion ? ` ${safeFrameworkVersion}` : ''} (${safeMode})${safeWorkspace ? ` | **Workspace:** ${safeWorkspace}` : ''}`,
         `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
         `- **Wall-Clock Duration:** ${formatDurationMs(perf.wallClockDurationMs)} (${formatTimingProvenanceLabel(perf.wallClockTimingSource)})${perf.hasParallelOverlap && perf.accumulatedScenarioDurationMs !== undefined ? ` | **Accumulated Scenarios (Parallel):** ${formatDurationMs(perf.accumulatedScenarioDurationMs)}` : ''}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)} (${formatTimingProvenanceLabel(perf.stepTimingSource)})` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
 
     if (run.fingerprint) {
-        lines.push(`- **Fingerprint:** \`${run.fingerprint.id}\` (${formatExecutionFingerprintSummary(run.fingerprint).replace(`${run.fingerprint.id} · `, '')})`);
+        const rawFingerprintSummary = formatExecutionFingerprintSummary(run.fingerprint).replace(`${run.fingerprint.id} · `, '');
+        const safeFingerprintId = formatMarkdownInlineCode(run.fingerprint.id, 80, 'unknown');
+        const safeFingerprintDetail = formatMarkdownProseLabel(rawFingerprintSummary, 160, '');
+        lines.push(`- **Fingerprint:** ${safeFingerprintId}${safeFingerprintDetail ? ` (${safeFingerprintDetail})` : ''}`);
+    }
+
+    if (run.selection?.filterSummary) {
+        const safeSelectionFilter = formatMarkdownProseLabel(run.selection.filterSummary, 160, '');
+        if (safeSelectionFilter) {
+            lines.push(`- **Selection Filter:** ${safeSelectionFilter}`);
+        }
     }
 
     if (availability.isIncompleteRun) {
@@ -308,9 +374,50 @@ export function formatExecutionSummaryMarkdown(
         lines.push('- **Source Locations:** Unavailable (not provided by framework)');
     }
 
+    const pytestOutcomeParts: string[] = [];
+    if (pytestOutcomes.xfail > 0) {
+        pytestOutcomeParts.push(`${pytestOutcomes.xfail} xfail (in skipped)`);
+    }
+    if (pytestOutcomes.xpass > 0) {
+        pytestOutcomeParts.push(`${pytestOutcomes.xpass} xpass (in passed)`);
+    }
+    if (pytestOutcomes.strictXpass > 0) {
+        pytestOutcomeParts.push(`${pytestOutcomes.strictXpass} strict xpass (in failed)`);
+    }
+    const originParts: string[] = [];
+    if (pytestOutcomes.setupFailures > 0) {
+        originParts.push(`${pytestOutcomes.setupFailures} setup`);
+    }
+    if (pytestOutcomes.teardownFailures > 0) {
+        originParts.push(`${pytestOutcomes.teardownFailures} teardown`);
+    }
+    if (pytestOutcomes.collectionFailures > 0) {
+        originParts.push(`${pytestOutcomes.collectionFailures} collection`);
+    }
+    if (pytestOutcomes.scenarioBodyFailures > 0) {
+        originParts.push(`${pytestOutcomes.scenarioBodyFailures} scenario body`);
+    }
+    if (originParts.length > 0 && pytestOutcomes.stepFailures > 0) {
+        originParts.push(`${pytestOutcomes.stepFailures} step`);
+    }
+    if (pytestOutcomeParts.length > 0 || originParts.length > 0) {
+        const combined = [
+            ...pytestOutcomeParts,
+            ...(originParts.length > 0 ? [`failure origins: ${originParts.join(', ')}`] : [])
+        ];
+        lines.push(`- **Framework Outcomes:** ${combined.join(' · ')}`);
+    }
+
     if (delta) {
         const deltaBits: string[] = [];
-        if (delta.comparability === 'non_comparable') {
+        if (delta.isCrossFramework) {
+            const prevFw = formatMarkdownProseLabel(delta.previousFramework, 48, 'other framework');
+            const curFw = formatMarkdownProseLabel(delta.currentFramework ?? run.framework, 48, 'current framework');
+            const diffCount = delta.outcomeTransitions?.length ?? 0;
+            deltaBits.push(
+                `explicit cross-framework parity (${curFw} vs ${prevFw}; non-comparable, ${delta.matchedCount} common, ${diffCount} outcome difference${diffCount === 1 ? '' : 's'})`
+            );
+        } else if (delta.comparability === 'non_comparable') {
             deltaBits.push(`non-comparable (${delta.comparabilityReasons.join(', ') || 'incompatible'})`);
         } else if (delta.comparability === 'partial') {
             deltaBits.push(`partial (${delta.matchedCount} common)`);
@@ -320,6 +427,12 @@ export function formatExecutionSummaryMarkdown(
         }
         if (delta.fixedScenarioIds.length > 0) {
             deltaBits.push(`${delta.fixedScenarioIds.length} fixed`);
+        }
+        if ((delta.xfailScenarioIds?.length ?? 0) > 0) {
+            deltaBits.push(`${delta.xfailScenarioIds!.length} xfail unchanged`);
+        }
+        if (!delta.isCrossFramework && (delta.outcomeTransitions?.length ?? 0) > 0) {
+            deltaBits.push(`${delta.outcomeTransitions!.length} outcome transition(s)`);
         }
         if (delta.passRateDelta !== undefined && delta.passRateDelta !== 0 && delta.passRateDenominator > 0) {
             const sign = delta.passRateDelta > 0 ? '+' : '';
@@ -354,20 +467,51 @@ export function formatExecutionSummaryMarkdown(
         }
     }
 
+    const leaves = getExecutableLeafScenarios(run);
+    const runSensitiveSet = new Set<string>();
+    for (const sc of leaves) {
+        for (const val of extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues)) {
+            if (val.length >= 3) {
+                runSensitiveSet.add(val);
+            }
+        }
+    }
+    const runSensitiveValues = [...runSensitiveSet].sort((a, b) => b.length - a.length);
+    const redactMdSensitive = (raw: string | undefined): string =>
+        raw ? redactSensitiveExampleValuesInText(raw, runSensitiveValues) : '';
+
     if (clusters.length > 0) {
         lines.push('', `### Failures (${counts.failedTotal} across ${clusters.length} similar failure group${clusters.length === 1 ? '' : 's'})`);
         for (const c of clusters.slice(0, 10)) {
-            const sourceSuffix = c.sourceFrame ? ` · ${c.sourceFrame}` : '';
-            lines.push(`- **(${c.count}×)** \`${redactSensitiveFailureText(c.signature)}\` *(${c.fingerprint}${sourceSuffix})*`);
+            const safeSignature = formatMarkdownInlineCode(redactMdSensitive(c.signature), 240, 'Failure');
+            const safeFingerprint = escapeMarkdownInlineText(c.fingerprint);
+            const safeSourceFrame = c.sourceFrame ? formatMarkdownProseLabel(redactMdSensitive(c.sourceFrame), 120, '') : '';
+            const sourceSuffix = safeSourceFrame ? ` · ${safeSourceFrame}` : '';
+            lines.push(`- **(${c.count}×)** ${safeSignature} *(${safeFingerprint}${sourceSuffix})*`);
         }
     }
 
     if (perf.slowestSteps.length > 0) {
         lines.push('', '### Slowest Steps');
         for (const st of perf.slowestSteps.slice(0, 5)) {
-            const safeStep = formatBoundedDisplayLabel(st.stepText, 140, 'Unnamed Step');
-            const safeScenario = formatBoundedDisplayLabel(st.scenarioName, 120, 'Unnamed Scenario');
-            lines.push(`- **${formatDurationMs(st.durationMs)}** (\`${safeStep}\` in *${safeScenario}*)`);
+            const safeStep = formatMarkdownInlineCode(redactMdSensitive(st.stepText), 140, 'Unnamed Step');
+            const safeScenario = formatMarkdownProseLabel(redactMdSensitive(st.scenarioName), 120, 'Unnamed Scenario');
+            lines.push(`- **${formatDurationMs(st.durationMs)}** (${safeStep} in *${safeScenario}*)`);
+        }
+    }
+
+    const measuredImplCosts = stepCosts.filter(c => c.measuredCount > 0);
+    if (measuredImplCosts.length > 0) {
+        lines.push('', '### Measured Step Implementation Costs');
+        for (const cost of measuredImplCosts.slice(0, 5)) {
+            const safeLabel = formatMarkdownInlineCode(redactMdSensitive(cost.displayLabel), 140, 'Unnamed Implementation');
+            const measureLabel =
+                cost.missingDurationCount > 0
+                    ? `${cost.measuredCount}/${cost.callCount} measured`
+                    : `${cost.callCount} call${cost.callCount === 1 ? '' : 's'}`;
+            lines.push(
+                `- **${formatDurationMs(cost.totalDurationMs)} total** (avg ${formatDurationMs(cost.averageDurationMs)}, ${measureLabel}) · ${safeLabel}`
+            );
         }
     }
 
@@ -464,3 +608,4 @@ export * from './statistics';
 export * from './grouping';
 export * from './comparison';
 export * from './parameterInsights';
+export * from './reports';

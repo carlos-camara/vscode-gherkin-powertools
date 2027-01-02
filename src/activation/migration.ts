@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { logger } from '../logger';
-import { parseArgsStringToVector } from '../execution';
+import { formatRedactedCommandForLog, parseArgsStringToVector } from '../execution';
 import { isWorkspaceTrusted } from '../utils/workspaceTrust';
 
 /**
@@ -56,7 +56,9 @@ export async function migrateLegacyExecutionSettings(): Promise<void> {
                 const args = parts.slice(1);
                 // Save to the new execution object before removing the legacy key so write failures never lose settings
                 await config.update('execution', { executable, arguments: args }, target);
-                logger.info(`Migrated legacy behave.command "${trimmed}" to behave.execution at target ${target}.`);
+                logger.info(
+                    `Migrated legacy behave.command "${formatRedactedCommandForLog(executable, args)}" to behave.execution at target ${target}.`
+                );
             }
         }
         // Clean up the deprecated command key once migration succeeds (or when execution is already configured)

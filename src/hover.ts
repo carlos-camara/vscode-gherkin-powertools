@@ -8,25 +8,58 @@ import {
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
 import { astRepository } from './ast';
-import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
+import {
+    BackgroundInterpolationMode,
+    EffectiveOutlineRowExpansion,
+    OutlinePreviewFramework,
+    OutlineRowExpansionOptions,
+    expandOutlineRowEffectiveSteps
+} from './scenarioExpansion';
 import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { isLineInsideDocString } from './utils/sourceNavigation';
+import { isLineInsideDocString, isPythonResourceUri } from './utils/sourceNavigation';
 import {
     resolveFeatureStepAtPosition,
     formatDecoratorPreview
 } from './utils/providerStepResolution';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
+import {
+    buildSafeFencedCodeBlock,
+    buildSafeInlineCodeSpan,
+    createUntrustedMarkdownString,
+    escapeMarkdownText
+} from './webview/security';
+
+export interface ScenarioOutlineRowPreviewResult {
+    readonly title: string;
+    readonly rendered: string;
+    readonly framework: OutlinePreviewFramework;
+    readonly backgroundInterpolationMode: BackgroundInterpolationMode;
+    readonly note?: string;
+    readonly expansion: EffectiveOutlineRowExpansion;
+}
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
  * `Examples` data row, returns a rendered Gherkin preview with inherited Feature/Rule
- * `Background` steps in exact execution order followed by interpolated Scenario steps.
+ * `Background` steps and authored Scenario steps in exact execution order, respecting the
+ * resolved framework's interpolation rules without invoking any Python interpreter.
  */
-export function buildScenarioOutlineRowPreview(docAST: any, zeroBasedLine: number): { title: string; rendered: string } | null {
-    const expanded = expandOutlineRowEffectiveSteps(docAST, zeroBasedLine);
+export function buildScenarioOutlineRowPreview(
+    docAST: any,
+    zeroBasedLine: number,
+    options?: OutlineRowExpansionOptions
+): ScenarioOutlineRowPreviewResult | null {
+    const expanded = expandOutlineRowEffectiveSteps(docAST, zeroBasedLine, options);
     if (!expanded) {
         return null;
     }
+
+    const bgIsDeclaredOnly =
+        expanded.backgroundInterpolationMode === 'uncertain_behave_version' ||
+        expanded.backgroundInterpolationMode === 'ambiguous_framework';
+    const bgSuffix = bgIsDeclaredOnly ? ' (declared source)' : '';
+    const ownSuffix = expanded.framework === 'ambiguous' ? ' (declared source)' : '';
 
     const lines: string[] = [];
     if (expanded.ruleName) {
@@ -35,24 +68,48 @@ export function buildScenarioOutlineRowPreview(docAST: any, zeroBasedLine: numbe
     lines.push(`Scenario: ${expanded.renderedScenarioName}`);
 
     if (expanded.featureBackgroundSteps.length > 0) {
-        lines.push('    # Inherited from Feature Background');
+        lines.push(`    # Inherited from Feature Background${bgSuffix}`);
         for (const step of expanded.featureBackgroundSteps) {
             lines.push(`    ${step.keyword}${step.text}`);
         }
     }
     if (expanded.ruleBackgroundSteps.length > 0) {
-        lines.push(`    # Inherited from Rule Background${expanded.ruleName ? ` (${expanded.ruleName})` : ''}`);
+        lines.push(
+            `    # Inherited from Rule Background${expanded.ruleName ? ` (${expanded.ruleName})` : ''}${bgSuffix}`
+        );
         for (const step of expanded.ruleBackgroundSteps) {
             lines.push(`    ${step.keyword}${step.text}`);
         }
+    }
+    if (
+        expanded.authoredSteps.length > 0 &&
+        (expanded.featureBackgroundSteps.length > 0 ||
+            expanded.ruleBackgroundSteps.length > 0 ||
+            expanded.framework === 'ambiguous')
+    ) {
+        lines.push(`    # Scenario Steps${ownSuffix}`);
     }
     for (const step of expanded.authoredSteps) {
         lines.push(`    ${step.keyword}${step.text}`);
     }
 
+    const noteParts: string[] = [];
+    if (expanded.interpolationWarning) {
+        noteParts.push(expanded.interpolationWarning);
+    }
+    if (expanded.missingPlaceholders.length > 0) {
+        noteParts.push(
+            `Missing Examples column(s) for placeholder(s): ${expanded.missingPlaceholders.map(p => `<${p}>`).join(', ')}.`
+        );
+    }
+
     return {
         title: `Scenario Outline Preview — Row ${expanded.rowIndex + 1}`,
-        rendered: lines.join('\n')
+        rendered: lines.join('\n'),
+        framework: expanded.framework,
+        backgroundInterpolationMode: expanded.backgroundInterpolationMode,
+        ...(noteParts.length > 0 ? { note: noteParts.join(' ') } : {}),
+        expansion: expanded
     };
 }
 
@@ -60,11 +117,18 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
     private symbolCache: SymbolCache;
     private featureCache: FeatureCache;
     private environmentIndex?: EnvironmentIndexService;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
-    constructor(symbolCache: SymbolCache, featureCache: FeatureCache, environmentIndex?: EnvironmentIndexService) {
+    constructor(
+        symbolCache: SymbolCache,
+        featureCache: FeatureCache,
+        environmentIndex?: EnvironmentIndexService,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
+    ) {
         this.symbolCache = symbolCache;
         this.featureCache = featureCache;
         this.environmentIndex = environmentIndex;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async provideHover(
@@ -72,7 +136,30 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Hover | undefined> {
-        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        const isPython = document.languageId === 'python' || isPythonResourceUri(document.uri);
+        if (isPython) {
+            if (!this.pytestBddEditor) {
+                return undefined;
+            }
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested || routing.decision !== 'pytest-bdd') {
+                return undefined;
+            }
+            return this.pytestBddEditor.providePythonHover(document, position, routing.snapshot, token);
+        }
+
+        if (isLineInsideDocString(document, position.line)) {
+            return undefined;
+        }
+
+        const routing = this.pytestBddEditor
+            ? await this.pytestBddEditor.resolveRoutingForUri(document.uri, token)
+            : undefined;
+        if (token?.isCancellationRequested) {
             return undefined;
         }
 
@@ -88,7 +175,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                     return undefined;
                 }
                 if (typeof this.featureCache.hasStaleOrPartialFilesForTag === 'function') {
-                    hasStaleOrPartial = await this.featureCache.hasStaleOrPartialFilesForTag(tagName);
+                    hasStaleOrPartial = await this.featureCache.hasStaleOrPartialFilesForTag(tagName, document.uri);
                 }
             } catch {
                 hasStaleOrPartial = true;
@@ -97,14 +184,15 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 return undefined;
             }
             
-            const hoverContent = new vscode.MarkdownString();
-            hoverContent.appendMarkdown(`🏷️ **${tagName}**\n\nApplies to **${blastRadius}** scenarios across the workspace.`);
+            const hoverContent = createUntrustedMarkdownString();
+            hoverContent.appendMarkdown(`🏷️ **${buildSafeInlineCodeSpan(tagName)}**\n\nApplies to **${blastRadius}** scenarios across the workspace.`);
             
             if (hasStaleOrPartial) {
                 hoverContent.appendMarkdown(`\n\n> ⚠️ **Warning:** Some files containing this tag have unsaved syntax errors or are currently unreachable. The scenario count might be inaccurate.`);
             }
 
-            if (this.environmentIndex) {
+            // Only attach Behave environment.py hooks/fixtures when feature is not pytest-bdd or ambiguous
+            if (this.environmentIndex && routing?.decision !== 'pytest-bdd' && routing?.decision !== 'ambiguous') {
                 let envSymbols: EnvironmentSymbol[] = [];
                 try {
                     envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
@@ -127,9 +215,9 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                     for (const sym of sortedEnv) {
                         const link = SourceLocationPresenter.formatMarkdownLink(sym.uri, sym.line + 1);
                         const badge = sym.kind === 'fixture' ? '$(plug) `@fixture`' : '$(zap) hook';
-                        hoverContent.appendMarkdown(`- ${badge} **\`${sym.name}\`** — ${link}\n`);
+                        hoverContent.appendMarkdown(`- ${badge} **${buildSafeInlineCodeSpan(sym.name)}** — ${link}\n`);
                         if (sym.documentation) {
-                            hoverContent.appendMarkdown(`  > ${sym.documentation.split('\n')[0]}\n`);
+                            hoverContent.appendMarkdown(`\n${buildSafeFencedCodeBlock(sym.documentation.split('\n')[0], 'text')}\n`);
                         }
                     }
                 }
@@ -146,15 +234,37 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 if (token?.isCancellationRequested) {
                     return undefined;
                 }
-                const preview = buildScenarioOutlineRowPreview(docAST, position.line);
+                const previewOptions: OutlineRowExpansionOptions =
+                    routing?.decision === 'pytest-bdd'
+                        ? { framework: 'pytest-bdd' }
+                        : routing?.decision === 'ambiguous'
+                          ? { framework: 'ambiguous' }
+                          : { framework: 'behave' };
+                const preview = buildScenarioOutlineRowPreview(docAST, position.line, previewOptions);
                 if (preview) {
-                    const md = new vscode.MarkdownString();
-                    md.appendMarkdown(`**${preview.title}**\n\n`);
+                    const md = createUntrustedMarkdownString();
+                    md.appendMarkdown(`**${escapeMarkdownText(preview.title)}**\n\n`);
                     md.appendCodeblock(preview.rendered, 'gherkin');
+                    if (preview.note) {
+                        md.appendMarkdown(`\n> ℹ️ ${escapeMarkdownText(preview.note)}\n`);
+                    }
                     return new vscode.Hover(md, document.lineAt(position.line).range);
                 }
             } catch {
                 // Fall through if AST cannot be parsed
+            }
+        }
+
+        if (routing) {
+            if (routing.decision === 'pytest-bdd' && this.pytestBddEditor) {
+                return this.pytestBddEditor.provideHover(document, position, routing.snapshot, token);
+            }
+            if (routing.decision === 'ambiguous') {
+                const md = createUntrustedMarkdownString(true);
+                md.appendMarkdown(
+                    `$(info) **Ambiguous BDD Framework Ownership** (${escapeMarkdownText(routing.candidateFrameworkIds.join(' vs '))}): ${escapeMarkdownText(routing.remediation)}`
+                );
+                return new vscode.Hover(md, document.lineAt(position.line).range);
             }
         }
 
@@ -190,19 +300,24 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
         }
 
         // Construct Hover Markdown
-        const hoverContent = new vscode.MarkdownString();
-        hoverContent.supportThemeIcons = true;
+        const hoverContent = createUntrustedMarkdownString(true);
 
         if (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length > 0) {
             hoverContent.appendMarkdown(
-                `ℹ️ **Step Match Uncertain (Unsupported Matcher):** No statically evaluable definition matched \`${stepText}\`, and **${unsupportedInScope.length}** definition(s) in scope cannot be statically evaluated:\n\n`
+                `ℹ️ **Step Match Uncertain (Unsupported Matcher):** No statically evaluable definition matched ${buildSafeInlineCodeSpan(stepText)}, and **${unsupportedInScope.length}** definition(s) in scope cannot be statically evaluated:\n\n`
             );
             for (const uDef of unsupportedInScope.slice(0, 5)) {
                 const uLine = uDef.decoratorRange ? uDef.decoratorRange.start.line + 1 : 1;
                 const uLink = SourceLocationPresenter.formatMarkdownLink(uDef.uri, uLine);
                 const diagnosis = describeUnsupportedMatcher(uDef);
+                const safeExplanation = diagnosis.explanation
+                    .replace(/\\/g, '\\\\')
+                    .replace(/\[/g, '\\[')
+                    .replace(/\]/g, '\\]')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;');
                 hoverContent.appendMarkdown(
-                    `- \`@${uDef.type}\` (**${diagnosis.shortLabel}**) — ${uLink}: ${diagnosis.explanation}\n`
+                    `- ${buildSafeInlineCodeSpan(`@${uDef.type}`)} (**${escapeMarkdownText(diagnosis.shortLabel)}**) — ${uLink}: ${safeExplanation}\n`
                 );
             }
             if (unsupportedInScope.length > 5) {
@@ -219,7 +334,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             }
             if (resolution.unresolvedRowCount > 0) {
                 const sample = resolution.rowOutcomes.find(o => o.status === 'unresolved');
-                const sampleHint = sample ? ` (e.g. "${sample.renderedText}")` : '';
+                const sampleHint = sample ? ` (e.g. "${escapeMarkdownText(sample.renderedText)}")` : '';
                 summaryParts.push(`⚠️ ${resolution.unresolvedRowCount} unresolved${sampleHint}`);
             }
             if (resolution.ambiguousRowCount > 0) {
@@ -261,12 +376,12 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             else if (stepDef.type === 'when') icon = 'symbol-method';
             else if (stepDef.type === 'then') icon = 'symbol-constant';
 
-            hoverContent.appendMarkdown(`$(${icon}) **${stepDef.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${displayLink}${spanNote} &nbsp;•&nbsp; $(gear) \`${stepDef.matcherType}\`\n\n`);
+            hoverContent.appendMarkdown(`$(${icon}) **${buildSafeInlineCodeSpan(stepDef.functionName || 'step_impl')}** &nbsp;•&nbsp; $(file) ${displayLink}${spanNote} &nbsp;•&nbsp; $(gear) ${buildSafeInlineCodeSpan(stepDef.matcherType)}\n\n`);
             
             if (!stepDef.evaluable) {
-                hoverContent.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${stepDef.compilationError || 'Dynamic expression is not supported'}\n\n`);
+                hoverContent.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${escapeMarkdownText(stepDef.compilationError || 'Dynamic expression is not supported')}\n\n`);
             } else if (stepDef.opaqueCustomTypes && stepDef.opaqueCustomTypes.length > 0) {
-                const typeNames = stepDef.opaqueCustomTypes.map(t => `\`${t}\``).join(', ');
+                const typeNames = stepDef.opaqueCustomTypes.map(t => buildSafeInlineCodeSpan(t)).join(', ');
                 hoverContent.appendMarkdown(`> ℹ️ **Unverified Custom Type(s):** ${typeNames} has no static regex pattern and was matched permissively.\n\n`);
             }
             

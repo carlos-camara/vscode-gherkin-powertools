@@ -19,10 +19,13 @@ const UNTRUSTED_EXPR_PATTERNS = [
   /\$\{\{\s*github\.event\.pull_request\.(title|body|head\.label|head\.ref)\b/i,
   /\$\{\{\s*github\.event\.comment\.body\b/i,
   /\$\{\{\s*github\.event\.review\.body\b/i,
+  /\$\{\{\s*github\.event\.discussion\.(title|body)\b/i,
+  /\$\{\{\s*github\.event\.release\.body\b/i,
+  /\$\{\{\s*github\.event\.commits\b/i,
   /\$\{\{\s*github\.event\.head_commit\.message\b/i,
   /\$\{\{\s*github\.head_ref\b/i,
   /\$\{\{\s*github\.event\.workflow_run\.head_branch\b/i,
-  /\$\{\{\s*github\.event\.inputs\./i,
+  /\$\{\{\s*(?:github\.event\.)?inputs\./i,
 ];
 
 function normalizePath(p) {
@@ -273,6 +276,13 @@ function checkStepSecurity(file, context, step, violations) {
         message: `Release workflow job '${context.jobId}' step '${stepName}' must not enable setup-node 'cache: ${stepWith.cache}'.`,
       });
     }
+    if (/^actions\/setup-python@/i.test(usesRef) && stepWith.cache) {
+      violations.push({
+        file,
+        rule: 'cache-poisoning',
+        message: `Release workflow job '${context.jobId}' step '${stepName}' must not enable setup-python 'cache: ${stepWith.cache}'.`,
+      });
+    }
     if (usesRef === './.github/actions/setup-build') {
       const useCache = stepWith['use-cache'];
       if (useCache !== false && useCache !== 'false') {
@@ -346,6 +356,24 @@ function auditCompositeAction(file, doc, violations) {
         message: `Composite action '${file}' must gate actions/setup-node 'cache' behind "inputs.use-cache == 'true'".`,
       });
     }
+    const cleanNodeStep = steps.find(
+      (s) =>
+        s &&
+        typeof s.uses === 'string' &&
+        /^actions\/setup-node@/i.test(s.uses) &&
+        typeof s.if === 'string' &&
+        /inputs\.use-cache\s*!=\s*'true'/.test(s.if)
+    );
+    if (cleanNodeStep) {
+      const pmCache = cleanNodeStep.with && cleanNodeStep.with['package-manager-cache'];
+      if (pmCache !== false && pmCache !== 'false') {
+        violations.push({
+          file,
+          rule: 'cache-poisoning',
+          message: `Composite action '${file}' uncached actions/setup-node step must set 'package-manager-cache: false' to prevent automatic v6+/v7 caching in release builds.`,
+        });
+      }
+    }
   }
 }
 
@@ -364,6 +392,20 @@ function auditReleaseWorkflow(file, doc, triggers, violations) {
   const jobs = doc.jobs && typeof doc.jobs === 'object' ? doc.jobs : {};
   const buildJob = jobs['build-and-validate'];
   const publishJob = jobs.publish;
+
+  for (const [jobId, job] of Object.entries(jobs)) {
+    if (!job || typeof job !== 'object' || jobId === 'publish' || jobId === 'build-and-validate') {
+      continue;
+    }
+    const jobPerms = job.permissions || {};
+    if (jobPerms.contents !== 'read' || Object.values(jobPerms).includes('write')) {
+      violations.push({
+        file,
+        rule: 'release-isolation',
+        message: `Non-publish release job '${jobId}' must remain strictly read-only (contents: read).`,
+      });
+    }
+  }
 
   if (!buildJob) {
     violations.push({
@@ -421,11 +463,11 @@ function auditReleaseWorkflow(file, doc, triggers, violations) {
 
     const publishSteps = Array.isArray(publishJob.steps) ? publishJob.steps : [];
     const publishRuns = publishSteps.map((s) => (s && typeof s.run === 'string' ? s.run : '')).join('\n');
-    if (/\bnpm\s+(ci|install)\b|\bnpx\b/i.test(publishRuns)) {
+    if (/\bnpm\s+(ci|install)\b|\bnpx\b|\bpip\s+install\b/i.test(publishRuns)) {
       violations.push({
         file,
         rule: 'release-isolation',
-        message: `Privileged 'publish' job must never execute 'npm install', 'npm ci', or 'npx'.`,
+        message: `Privileged 'publish' job must never execute 'npm install', 'npm ci', 'npx', or 'pip install'.`,
       });
     }
 
@@ -446,7 +488,12 @@ function auditReleaseWorkflow(file, doc, triggers, violations) {
 
     // Verify live publish steps enforce refs/heads/main
     const mutatingSteps = publishSteps.filter(
-      (s) => s && typeof s.run === 'string' && /(gh\s+release\s+(create|upload)|git\s+push|git\/refs)/i.test(s.run)
+      (s) =>
+        s &&
+        typeof s.run === 'string' &&
+        /(gh\s+release\s+(create|upload)|git\s+push|git\/refs|verify-publish-artifact\.js\s+--mode\s+(ensure-tag|ensure-release|upload-asset))/i.test(
+          s.run
+        )
     );
     if (mutatingSteps.length === 0) {
       violations.push({

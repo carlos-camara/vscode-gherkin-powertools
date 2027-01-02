@@ -73,6 +73,8 @@ dist/cli.js
 scripts/**
 security/**
 **/__pycache__/**
+**/.pytest_cache/**
+.pytest_cache/**
 **/*.pyc
 **/*.pyo
 .markdownlint.json

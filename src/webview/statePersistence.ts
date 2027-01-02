@@ -43,6 +43,12 @@ export interface PersistedInspectorUiPreferences {
     readonly outlineStatusFilter: InspectorUiState['outlineStatusFilter'];
     readonly regressionsOnly: boolean;
     readonly outputScope: InspectorUiState['outputScope'];
+    readonly collapsedSections: Readonly<{
+        map: boolean;
+        failed: boolean;
+        features: boolean;
+        perf: boolean;
+    }>;
 }
 
 /**
@@ -118,7 +124,13 @@ export function buildPersistedInspectorViewState(
             timelineSort: VALID_TIMELINE_SORTS.has(uiState.timelineSort) ? uiState.timelineSort : defaults.timelineSort,
             outlineStatusFilter: VALID_MAP_FILTERS.has(uiState.outlineStatusFilter) ? uiState.outlineStatusFilter : defaults.outlineStatusFilter,
             regressionsOnly: Boolean(uiState.regressionsOnly),
-            outputScope: VALID_OUTPUT_SCOPES.has(uiState.outputScope) ? uiState.outputScope : defaults.outputScope
+            outputScope: VALID_OUTPUT_SCOPES.has(uiState.outputScope) ? uiState.outputScope : defaults.outputScope,
+            collapsedSections: Object.freeze({
+                map: Boolean(uiState.collapsedSections?.map),
+                failed: Boolean(uiState.collapsedSections?.failed),
+                features: Boolean(uiState.collapsedSections?.features),
+                perf: Boolean(uiState.collapsedSections?.perf)
+            })
         })
     });
 }
@@ -160,6 +172,8 @@ export function parsePersistedInspectorViewState(
     const pickEnum = <T extends string>(candidate: unknown, allowed: ReadonlySet<T>, fallback: T): T =>
         typeof candidate === 'string' && allowed.has(candidate as T) ? (candidate as T) : fallback;
 
+    const rawCollapsed = isPlainObject(rawPrefs.collapsedSections) ? rawPrefs.collapsedSections : {};
+
     return Object.freeze({
         version: INSPECTOR_PERSISTED_STATE_VERSION,
         workspaceSignature: expectedWorkspaceSignature,
@@ -176,7 +190,13 @@ export function parsePersistedInspectorViewState(
             timelineSort: pickEnum(rawPrefs.timelineSort, VALID_TIMELINE_SORTS, defaults.timelineSort),
             outlineStatusFilter: pickEnum(rawPrefs.outlineStatusFilter, VALID_MAP_FILTERS, defaults.outlineStatusFilter),
             regressionsOnly: typeof rawPrefs.regressionsOnly === 'boolean' ? rawPrefs.regressionsOnly : defaults.regressionsOnly,
-            outputScope: pickEnum(rawPrefs.outputScope, VALID_OUTPUT_SCOPES, defaults.outputScope)
+            outputScope: pickEnum(rawPrefs.outputScope, VALID_OUTPUT_SCOPES, defaults.outputScope),
+            collapsedSections: Object.freeze({
+                map: typeof rawCollapsed.map === 'boolean' ? rawCollapsed.map : false,
+                failed: typeof rawCollapsed.failed === 'boolean' ? rawCollapsed.failed : false,
+                features: typeof rawCollapsed.features === 'boolean' ? rawCollapsed.features : false,
+                perf: typeof rawCollapsed.perf === 'boolean' ? rawCollapsed.perf : false
+            })
         })
     });
 }
@@ -252,6 +272,127 @@ export async function savePersistedInspectorState(
     }
     try {
         await storage.update(INSPECTOR_PERSISTED_STATE_KEY, state);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export const HEALTH_DASHBOARD_PERSISTED_STATE_KEY = 'gherkinPowerTools.healthDashboard.viewState.v1';
+export const HEALTH_DASHBOARD_PERSISTED_STATE_VERSION = 1 as const;
+const MAX_DASHBOARD_EXPANDED_PANELS = 20;
+const SAFE_DASHBOARD_VIEW_TOKEN_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_DASHBOARD_FILTER_TYPE_RE = /^[a-zA-Z0-9_-](?:[a-zA-Z0-9 _-]{0,62}[a-zA-Z0-9_-])?$/;
+
+/**
+ * Strictly allowlisted, privacy-safe Project Health Dashboard view state
+ * persisted in `workspaceState`. Stores only panel expansion IDs and anti-pattern
+ * filter category tokens keyed by workspace signature — never source code, file
+ * paths, or free-text queries.
+ */
+export interface PersistedHealthDashboardViewState {
+    readonly version: typeof HEALTH_DASHBOARD_PERSISTED_STATE_VERSION;
+    readonly workspaceSignature: string;
+    readonly expandedPanels: readonly string[];
+    readonly activeFilterType: string;
+}
+
+function sanitizeDashboardPanelIds(raw: unknown): string[] {
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+        if (typeof item !== 'string' || !SAFE_DASHBOARD_VIEW_TOKEN_RE.test(item)) {
+            continue;
+        }
+        if (!seen.has(item)) {
+            seen.add(item);
+            unique.push(item);
+            if (unique.length >= MAX_DASHBOARD_EXPANDED_PANELS) {
+                break;
+            }
+        }
+    }
+    return unique;
+}
+
+function sanitizeDashboardFilterType(raw: unknown): string {
+    if (typeof raw !== 'string') {
+        return '';
+    }
+    const trimmed = raw.trim();
+    return trimmed.length > 0 && SAFE_DASHBOARD_FILTER_TYPE_RE.test(trimmed) ? trimmed : '';
+}
+
+export function buildPersistedHealthDashboardViewState(
+    workspaceSignature: string,
+    expandedPanels: readonly string[],
+    activeFilterType: string
+): PersistedHealthDashboardViewState {
+    return Object.freeze({
+        version: HEALTH_DASHBOARD_PERSISTED_STATE_VERSION,
+        workspaceSignature: typeof workspaceSignature === 'string' && workspaceSignature.length > 0
+            ? workspaceSignature
+            : 'ws:none',
+        expandedPanels: Object.freeze(sanitizeDashboardPanelIds(expandedPanels)),
+        activeFilterType: sanitizeDashboardFilterType(activeFilterType)
+    });
+}
+
+export function parsePersistedHealthDashboardViewState(
+    raw: unknown,
+    expectedWorkspaceSignature: string
+): PersistedHealthDashboardViewState | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return undefined;
+    }
+    const rec = raw as Record<string, unknown>;
+    if (rec.version !== HEALTH_DASHBOARD_PERSISTED_STATE_VERSION) {
+        return undefined;
+    }
+    if (typeof rec.workspaceSignature !== 'string' || rec.workspaceSignature !== expectedWorkspaceSignature) {
+        return undefined;
+    }
+    if (!Array.isArray(rec.expandedPanels)) {
+        return undefined;
+    }
+    const activeFilterType = rec.activeFilterType === undefined ? '' : rec.activeFilterType;
+    if (typeof activeFilterType !== 'string') {
+        return undefined;
+    }
+    return buildPersistedHealthDashboardViewState(
+        expectedWorkspaceSignature,
+        sanitizeDashboardPanelIds(rec.expandedPanels),
+        sanitizeDashboardFilterType(activeFilterType)
+    );
+}
+
+export function loadPersistedHealthDashboardState(
+    storage: vscode.Memento | undefined,
+    expectedWorkspaceSignature: string
+): PersistedHealthDashboardViewState | undefined {
+    if (!storage || typeof storage.get !== 'function') {
+        return undefined;
+    }
+    try {
+        const raw = storage.get<unknown>(HEALTH_DASHBOARD_PERSISTED_STATE_KEY);
+        return parsePersistedHealthDashboardViewState(raw, expectedWorkspaceSignature);
+    } catch {
+        return undefined;
+    }
+}
+
+export async function savePersistedHealthDashboardState(
+    storage: vscode.Memento | undefined,
+    state: PersistedHealthDashboardViewState | undefined
+): Promise<boolean> {
+    if (!storage || typeof storage.update !== 'function') {
+        return false;
+    }
+    try {
+        await storage.update(HEALTH_DASHBOARD_PERSISTED_STATE_KEY, state);
         return true;
     } catch {
         return false;

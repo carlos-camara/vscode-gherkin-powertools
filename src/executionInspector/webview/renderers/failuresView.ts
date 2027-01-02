@@ -139,9 +139,12 @@ export function getFailuresViewScript(): string {
         const hasProcessOrHookError = Boolean(
             run.processError ||
             erroredScenarios.some(s =>
-                !s.steps ||
-                s.steps.length === 0 ||
-                s.steps.some(st => st.isHook && isFail(st.status))
+                (typeof s.stepCount === 'number' ? s.stepCount === 0 : (!s.steps || s.steps.length === 0)) ||
+                s.failureOrigin === 'setup' ||
+                s.failureOrigin === 'teardown' ||
+                s.failureOrigin === 'collection' ||
+                Boolean(s.failedStepSummary && s.failedStepSummary.isHook) ||
+                (s.steps && s.steps.some(st => st.isHook && isFail(st.status)))
             )
         );
         const erroredChipLabel = hasProcessOrHookError ? 'Process Errors' : 'Runtime Errors';
@@ -150,12 +153,13 @@ export function getFailuresViewScript(): string {
             : 'Filter to runtime step exceptions such as RuntimeError or TimeoutError (excluding assertion failures)';
         const maxInlineClusters = (ui.clustersExpanded || clusters.length <= 6) ? clusters.length : 5;
         const hiddenClusters = Math.max(0, clusters.length - maxInlineClusters);
-        let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly && !ui.erroredOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
+        const allFailuresChipActive = ui.failureClusterId === 'all' && !ui.regressionsOnly && !ui.erroredOnly;
+        let chipsHtml = '<button type="button" class="chip' + (allFailuresChipActive ? ' active' : '') + '" aria-pressed="' + (allFailuresChipActive ? 'true' : 'false') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
         if (erroredOnlyCount > 0 && (erroredOnlyCount < allFailed.length || ui.erroredOnly)) {
-            chipsHtml += '<button type="button" class="chip' + (ui.erroredOnly ? ' active' : '') + '" data-action="toggle-errored-only" title="' + escAttr(erroredChipTitle) + '"><span class="chip-dot failed" aria-hidden="true"></span><span>' + esc(erroredChipLabel + ' (' + erroredOnlyCount + ')') + '</span></button>';
+            chipsHtml += '<button type="button" class="chip' + (ui.erroredOnly ? ' active' : '') + '" aria-pressed="' + (ui.erroredOnly ? 'true' : 'false') + '" data-action="toggle-errored-only" title="' + escAttr(erroredChipTitle) + '"><span class="chip-dot failed" aria-hidden="true"></span><span>' + esc(erroredChipLabel + ' (' + erroredOnlyCount + ')') + '</span></button>';
         }
         if (regressionIds.size > 0) {
-            chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
+            chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" aria-pressed="' + (ui.regressionsOnly ? 'true' : 'false') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
         }
         if (clusters.length > 1 || (clusters.length === 1 && clusters[0].count > 1)) {
             const visibleClusters = clusters.slice(0, maxInlineClusters);
@@ -200,7 +204,7 @@ export function getFailuresViewScript(): string {
                     const trimmed = cl.signature.length > maxMsgLen ? cl.signature.slice(0, maxMsgLen - 1) + '…' : cl.signature;
                     displaySig = trimmed + ' · ' + suffix;
                 }
-                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(displaySig) + '</span></button>';
+                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" aria-pressed="' + (ui.failureClusterId === cl.id ? 'true' : 'false') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(displaySig) + '</span></button>';
             }).join('');
             if (hiddenClusters > 0) {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">+' + hiddenClusters + ' more</button>';
@@ -208,7 +212,26 @@ export function getFailuresViewScript(): string {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">Show less</button>';
             }
         }
-        const clusterBarHtml = '<div class="failures-top-bar" role="group" aria-label="Filter by similar failure group">' +
+        const processErrorAlertBanner = run.processError
+            ? (function () {
+                const procMsg = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
+                    ? run.processError.message
+                    : 'The test runner reported a process error alongside scenario failures.';
+                return '<section class="banner error" role="alert" data-state-kind="process-error" style="margin-bottom:10px;align-items:flex-start;flex-wrap:wrap;gap:8px;">' +
+                    '<div style="flex:1 1 280px;min-width:0;">' +
+                        '<strong>Runner Process Error:</strong> ' + esc(formatBoundedCellText(procMsg, 220)) +
+                    '</div>' +
+                    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                        '<button class="btn compact" type="button" data-action="toggle-output">View Execution Output</button>' +
+                        '<button class="btn compact" type="button" data-action="open-native-output">VS Code Output</button>' +
+                        '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
+                        '<button class="btn compact" type="button" data-action="open-execution-settings">Execution Settings</button>' +
+                        '<button class="btn compact" type="button" data-action="copy-text" data-label="Process error" data-text="' + esc(procMsg) + '">Copy Error</button>' +
+                    '</div>' +
+                '</section>';
+            })()
+            : '';
+        const clusterBarHtml = processErrorAlertBanner + '<div class="failures-top-bar" role="group" aria-label="Filter by similar failure group">' +
             '<div class="cluster-chips">' + chipsHtml + '</div>' +
             '<div class="failures-top-actions">' +
                 '<button type="button" class="btn compact primary" data-action="rerun-failed" data-run-id="' + esc(run.id) + '" title="' + esc(failBatchHint) + '"' + (canBatchRerun ? '' : ' disabled') + '>' + svgIcon('refresh', 12) + '<span>Rerun All Failed (' + allFailed.length + ')</span></button>' +
@@ -244,12 +267,18 @@ export function getFailuresViewScript(): string {
                         const active = selected && sc.id === selected.id;
                         const errLine = extractErrorHeadline(sc);
                         const isReg = regressionIds.has(sc.id);
+                        const navOriginLabel = (sc.failureOrigin && sc.failureOrigin !== 'step')
+                            ? failureOriginLabel(sc.failureOrigin, sc.failurePhase)
+                            : '';
+                        const navAnnLabel = outcomeAnnotationLabel(sc.outcomeAnnotation);
                         const metaSub = sc.featureName + (typeof sc.durationMs === 'number' ? ' · ' + fmtMs(sc.durationMs) : '');
-                        return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" role="option" aria-selected="' + (active ? 'true' : 'false') + '" data-row-key="' + esc(sc.id) + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
+                        return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" role="option" tabindex="' + (active ? '0' : '-1') + '" aria-selected="' + (active ? 'true' : 'false') + '" data-row-key="' + esc(sc.id) + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
                             '<span class="failure-nav-badge" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                             '<span class="failure-nav-body">' +
                                 '<div class="failure-nav-title">' +
                                     '<span>' + esc(formatBoundedCellText(formatScenarioTitle(sc), 120)) + '</span>' +
+                                    (navOriginLabel ? '<span class="meta-pill status-errored" style="padding:0 5px;font-size:9.5px;">' + esc(navOriginLabel) + '</span>' : '') +
+                                    (navAnnLabel ? '<span class="meta-pill" style="padding:0 5px;font-size:9.5px;">' + esc(navAnnLabel) + '</span>' : '') +
                                     (isReg ? '<span class="meta-pill delta-bad" style="padding:0 5px;font-size:9.5px;">Regression</span>' : '') +
                                 '</div>' +
                                 '<div class="failure-nav-meta">' + esc(formatBoundedCellText(metaSub, 100)) + '</div>' +
@@ -262,9 +291,18 @@ export function getFailuresViewScript(): string {
         '</aside>';
 
         const failedStep = selected.steps.find(st => isFail(st.status));
-        const activeError = (failedStep && failedStep.error) || selected.error;
+        const selectedOrigin = selected.failureOrigin || (selected.error && selected.error.failureOrigin) || (failedStep ? 'step' : undefined);
+        const preferScenarioPhaseError = Boolean(
+            selected.error &&
+            (selectedOrigin === 'setup' || selectedOrigin === 'teardown' || selectedOrigin === 'collection' || !failedStep)
+        );
+        const activeError = preferScenarioPhaseError ? selected.error : ((failedStep && failedStep.error) || selected.error);
+        const activeOriginLabel = failureOriginLabel(selectedOrigin, selected.failurePhase || (activeError && activeError.phase));
+        const activeAnnLabel = outcomeAnnotationLabel(selected.outcomeAnnotation);
         const selectedCluster = clusters.find(cl => cl.scenarioIds && cl.scenarioIds.includes(selected.id)) || null;
-        const isDeletedFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
+        const selectedFreshness = getScenarioFreshness(run, selected);
+        const isDeletedFailSrc = Boolean((selected.sourceFreshness && selected.sourceFreshness.state === 'deleted') || (selectedFreshness && selectedFreshness.state === 'deleted'));
+        const isStaleFailSrc = Boolean((selected.sourceFreshness && selected.sourceFreshness.state === 'modified') || (selectedFreshness && selectedFreshness.state === 'modified'));
         const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedFailSrc && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebug = Boolean(canRerun && run.capabilities.debugging);
         const rerunHint = !snapshot.isWorkspaceTrusted
@@ -334,6 +372,8 @@ export function getFailuresViewScript(): string {
             ? '<div class="failure-error-callout">' +
                 '<div class="failure-error-head">' +
                     '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;">' +
+                        (activeOriginLabel ? '<span class="meta-pill ' + (selectedOrigin === 'step' ? 'status-failed' : 'status-errored') + '" style="padding:1px 7px;font-size:10.5px;">' + esc(activeOriginLabel) + '</span>' : '') +
+                        (activeAnnLabel ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;">' + esc(activeAnnLabel) + '</span>' : '') +
                         (activeError.exceptionType ? '<span class="meta-pill status-failed" style="padding:1px 7px;font-size:10.5px;">' + esc(activeError.exceptionType) + '</span>' : '') +
                         (activeError.truncated ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;color:var(--ei-warning);">Error truncated to fit memory budget</span>' : '') +
                         '<span class="failure-error-headline">' + esc(displayErrHeadline) + '</span>' +
@@ -376,9 +416,10 @@ export function getFailuresViewScript(): string {
         const errLocDuplicatesGherkin = Boolean(
             errLoc &&
             selected.featureUri &&
-            errLoc.uri.toLowerCase() === selected.featureUri.toLowerCase() &&
+            errLoc.uri === selected.featureUri &&
             (errLoc.line || 1) === gherkinLine
         );
+        const isPytestRun = String(run.framework || '').toLowerCase().includes('pytest');
         const isParseErr = Boolean(
             (activeError && activeError.exceptionType && /ParserError/i.test(activeError.exceptionType)) ||
             /ParserError|Failed to parse/i.test(cleanErrMsg)
@@ -386,17 +427,41 @@ export function getFailuresViewScript(): string {
         const isHookOrProcessFailure = Boolean((activeError && activeError.isHookOrProcessError) || selected.status === 'errored');
         const noStepsHeading = isParseErr
             ? 'Feature Parse Error (Before Steps Executed)'
-            : (!run.capabilities.stepStatus
-                ? 'Step Details Unsupported'
-                : (isHookOrProcessFailure ? 'Failed Outside Gherkin Steps' : 'No Step Events Recorded'));
+            : (selectedOrigin === 'setup'
+                ? 'Setup / Fixture Error (Before Steps Executed)'
+                : (selectedOrigin === 'teardown'
+                    ? 'Teardown Error (After Scenario Execution)'
+                    : (selectedOrigin === 'scenario_body'
+                        ? 'Scenario Body Failure (Outside Step Definitions)'
+                        : (!run.capabilities.stepStatus
+                            ? 'Step Details Unsupported'
+                            : (isHookOrProcessFailure ? 'Failed Outside Gherkin Steps' : 'No Step Events Recorded')))));
         const noStepsBody = isParseErr
             ? 'The test runner could not parse the Gherkin feature file, so none of its scenarios executed. Fixing the syntax error resolves all affected scenarios in this file.'
-            : (!run.capabilities.stepStatus
-                ? 'Step-level trail is not provided by this framework. Inspect the reported error message above for failure details.'
-                : (isHookOrProcessFailure
-                    ? 'This failure was reported outside a Gherkin step (such as a lifecycle hook or runner process error).'
-                    : 'The runner reported a scenario failure without emitting individual step events.'));
-        const stepSeqHtml = selected.steps.length > 0
+            : (selectedOrigin === 'setup'
+                ? (isPytestRun
+                    ? 'A pytest fixture or setup hook raised an error before any Gherkin step executed. Inspect the stack trace and conftest/test links above.'
+                    : 'A setup hook or test fixture raised an error before any Gherkin step executed. Inspect the stack trace and source links above.')
+                : (selectedOrigin === 'teardown'
+                    ? (isPytestRun
+                        ? 'A pytest fixture or teardown hook failed during cleanup after the scenario body completed.'
+                        : 'A teardown hook or test fixture failed during cleanup after the scenario body completed.')
+                    : (selectedOrigin === 'scenario_body'
+                        ? 'The scenario test function raised an exception outside a Gherkin step definition.'
+                        : (!run.capabilities.stepStatus
+                            ? 'Step-level trail is not provided by this framework. Inspect the reported error message above for failure details.'
+                            : (isHookOrProcessFailure
+                                ? 'This failure was reported outside a Gherkin step (such as a lifecycle hook or runner process error).'
+                                : 'The runner reported a scenario failure without emitting individual step events.')))));
+        const stepSeqHtml = selected.detailsDeferred
+            ? '<div class="timeline-empty-banner" role="status" aria-busy="true" data-loading-scenario-detail="' + escAttr(selected.id) + '" style="margin-top:14px;">' +
+                '<span class="timeline-empty-icon running" aria-hidden="true">●</span>' +
+                '<div style="flex:1;min-width:0;">' +
+                    '<div style="font-weight:600;font-size:12.5px;">Loading scenario details...</div>' +
+                    '<div style="font-size:11.5px;color:var(--ei-muted);margin-top:3px;line-height:1.48;">Fetching full step trail, stack trace, and captured output for this scenario.</div>' +
+                '</div>' +
+              '</div>'
+            : (selected.steps.length > 0
             ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
                 '<div class="step-trail">' + selected.steps.map(st => {
                     const note = (st.status === 'skipped' || st.status === 'not_executed' || st.status === 'unknown' || st.status === 'cancelled')
@@ -417,12 +482,12 @@ export function getFailuresViewScript(): string {
                         (errLoc && isSafeSourceUri(errLoc.uri) && run.capabilities.sourceNavigation
                             ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + escAttr(errLoc.uri) + '" data-line="' + safeLine(errLoc.line, 1) + '">' + svgIcon('alert', 12) + '<span>Open ' + esc(errLocLabel) + '</span></button>'
                             : '') +
-                        ((run.capabilities.executionLogs || (run.output && run.output.trim().length > 0))
+                        ((run.capabilities.executionLogs || run.hasOutput || (run.output && run.output.trim().length > 0))
                             ? '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Runner Output</span></button>'
                             : '') +
                     '</div>' +
                 '</div>' +
-              '</div>';
+              '</div>');
 
         const failedStepIndex = failedStep ? selected.steps.indexOf(failedStep) : -1;
         const failedStepLine = failedStep && failedStep.location && failedStep.location.line > 0
@@ -432,9 +497,11 @@ export function getFailuresViewScript(): string {
             ? (failedStepIndex >= 0
                 ? (' · failed at step ' + (failedStepIndex + 1) + (failedStepLine ? ' (line ' + failedStepLine + ')' : ''))
                 : (failedStepLine ? ' · failed at line ' + failedStepLine : ''))
-            : '';
+            : (selected.failedStepSummary && selected.failedStepSummary.line
+                ? (' · failed at line ' + selected.failedStepSummary.line)
+                : '');
 
-        const detailPane = '<div class="section-card" aria-label="Failure details">' +
+        const detailPane = '<section class="section-card" aria-label="Failure details">' +
             '<div class="failure-detail-header">' +
                 '<div style="min-width:0;flex:1 1 260px;">' +
                     '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
@@ -458,7 +525,7 @@ export function getFailuresViewScript(): string {
                     '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(rerunHint) + '"' + (canRerun ? '' : ' disabled') + '>' + svgIcon('play', 11) + '<span>Rerun</span></button>' +
                     '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(debugHint) + '"' + (canDebug ? '' : ' disabled') + '>' + svgIcon('bug', 12) + '<span>Debug</span></button>' +
                     (isSafeSourceUri(selected.featureUri) && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(gherkinLine, 1) + '" title="Open scenario in Gherkin feature">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(gherkinLine, 1) + '" title="' + escAttr(isDeletedFailSrc ? 'Source feature file was deleted after this run' : (isStaleFailSrc ? 'Source feature file was edited after this run; line may have moved' : 'Open scenario in Gherkin feature')) + '"' + (isDeletedFailSrc ? ' disabled' : '') + '>' + svgIcon('file', 12) + '<span>' + (isDeletedFailSrc ? 'Gherkin (Deleted)' : (isStaleFailSrc ? 'Gherkin (Stale)' : 'Gherkin')) + '</span></button>'
                         : '') +
                     (failedStep && failedStep.implementationLocation && isSafeSourceUri(failedStep.implementationLocation.uri) && run.capabilities.sourceNavigation
                         ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(failedStep.implementationLocation.uri) + '" data-line="' + safeLine(failedStep.implementationLocation.line, 1) + '" title="Open step implementation code">' + svgIcon('code', 12) + '<span>Step Code</span></button>'
@@ -477,7 +544,7 @@ export function getFailuresViewScript(): string {
             (selected.output
                 ? '<details style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;font-size:12px;">Relevant Execution Output</summary><pre class="code-block">' + esc(selected.output) + '</pre></details>'
                 : '') +
-        '</div>';
+        '</section>';
 
         return clusterBarHtml + '<div class="failures-layout">' + listPane + detailPane + '</div>';
     }`;

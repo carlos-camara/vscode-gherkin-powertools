@@ -10,8 +10,8 @@ Currently, the following versions of the extension receive security updates (`np
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.8.x   | :white_check_mark: |
-| < 1.8.0 | :x:                |
+| 1.9.x   | :white_check_mark: |
+| < 1.9.0 | :x:                |
 
 ## 2. Privacy Scope (No Telemetry, No Analytics)
 
@@ -30,7 +30,8 @@ To protect our users from supply-chain attacks, we have redesigned our release e
 - **Fork PR & Trigger Isolation**: PR workflows never use `pull_request_target` or custom publishing secrets, guard PR comment/check/label writes to same-repository pull requests, and require `pages.yml` `workflow_run` deployments to verify `conclusion == 'success'`, `head_branch == 'main'`, and repository identity.
 - **Decoupled Publishing & Cache Isolation**: Release builds (`release.yml`) disable mutable npm caches (`use-cache: 'false'`), run security and dependency gates before packaging, isolate VSIX creation (`contents: read`) from publication (`contents: write`), require `refs/heads/main` for live publishes, and create tags via the GitHub API using the verified provenance SHA.
 - **VSIX Cryptographic Verification**: Before any release is published, the pipeline cryptographically verifies the SHA-256 hash of the generated `.vsix` artifact against the source commit and checks that internal `extension/package.json` matches the exact source code version.
-- **VSIX Strict Asset Allowlist**: `npm run verify:vsix` (`scripts/verify-vsix.js`) enforces an explicit allowlist synced with `package.json` walkthrough assets, excludes `node_modules/`, hidden files, private fixtures, sourcemaps, and build artifacts, and permits only `assets/vscode_behave_formatter.py` and `assets/vendor/chart.umd.min.js`.
+- **VSIX Strict Asset Allowlist**: `npm run verify:vsix` (`scripts/verify-vsix.js`) enforces an explicit allowlist synced with `package.json` walkthrough assets, excludes `node_modules/`, hidden files, private fixtures, sourcemaps, and build artifacts, and permits only `assets/vscode_behave_formatter.py`, `assets/vscode_pytest_bdd_collector.py`, `assets/vscode_pytest_bdd_reporter.py`,
+  and `assets/vendor/chart.umd.min.js`.
 - **VSIX Secret & License Verification**: The verifier scans packaged text files for secret patterns without echoing raw values and checks that both `LICENSE` and `THIRD_PARTY_NOTICES.txt` are present and complete.
 
 ### Dependency Vulnerability & Vendored Asset Auditing
@@ -43,6 +44,15 @@ Every pull request and release runs automated dependency auditing (`npm audit --
 ### Execution Security (No Shell Injection)
 When executing Python Behave tests from the Test Explorer, Gherkin PowerTools mitigates command injection vulnerabilities by strictly using `vscode.ProcessExecution` and `child_process.spawn({ shell: false })`.
 Arguments are passed as discrete elements in an array, meaning no shell interpretation occurs. Git branch detection for historical metrics reads `.git/HEAD` directly from the filesystem without spawning shell subprocesses.
+
+### Execution Data Privacy & Redaction Boundaries
+Execution logs, failure fingerprints, diagnostic reports, Behave context snapshots, and Execution Inspector exports (`Copy Summary` Markdown, sanitized JSON, and sanitized CSV) apply automatic pattern-based and column-aware redaction and escaping before sharing:
+- **Redacted Secret Patterns**: Multiline and streamed PEM private key blocks, credentialed URLs, `Authorization` / `Proxy-Authorization` headers (`Bearer`, `Basic`, `Digest`, `Token`, `ApiKey`, or opaque values), `X-API-Key` / `X-Auth-Token` / `X-Access-Token` headers, `Cookie` / `Set-Cookie` headers, JWT tokens, well-known VCS/cloud/API token prefixes,
+  secret key-value pairs (including connection strings and query parameters), sensitive `Examples:` table columns and Behave context keys, and local user home paths.
+- **Markdown & HTML Escaping**: Execution Inspector exports (Markdown, JSON, CSV) redact dynamic fields (`run.name`, workspace name, failure signatures, source frames, step text, runtime node IDs, and scenario names), omit raw stdout/stderr logs and launch arguments by default, escape Markdown/HTML metacharacters in prose,
+  and use dynamic CommonMark backtick fences for inline code spans.
+- **Best-Effort Pattern Limits**: Automated redaction is pattern-based and cannot reliably identify arbitrary custom domain secrets, unnamed opaque strings, or proprietary payloads.
+  Raw in-memory execution outputs and stack traces stay local to the active VS Code session (bounded and never persisted to disk) so you can debug locally; always review exported summaries before posting to external channels.
 
 ### CLI Input Validation, Symlink Isolation & Report Sanitization
 The standalone CLI (`@carlos-camara/gherkin-pt`) validates all command options and file paths before reading or mutating files:
@@ -71,8 +81,10 @@ Gherkin PowerTools uses local storage provided by VS Code to persist certain con
 | Storage Location | Purpose | Contents Stored | How to Reset |
 | :--- | :--- | :--- | :--- |
 | **`workspaceState`** | Gherkin Health Dashboard Historical Trends | Aggregated numeric counts (e.g., number of steps) and branch names. **Does not store source code or file paths.** | Run the `Gherkin PowerTools: Clear History` command. |
+| **`workspaceState`** (`gherkinPowerTools.executionInspector.viewState.v1`) | Execution Inspector View Preferences | Allowlisted UI enum/boolean preferences (active tab, output drawer, sort/filter presets) keyed by a hashed workspace signature. **Never stores logs, error text, search strings, or run IDs.** | Resets on workspace folder change or when workspace storage is cleared. |
+| **`workspaceState`** (`gherkinPowerTools.healthDashboard.viewState.v1`) | Project Health Dashboard View Preferences | Allowlisted expanded panel IDs and active anti-pattern filter token keyed by a hashed workspace signature. **Never stores source code, file paths, or free-text queries.** | Resets on workspace folder change or when workspace storage is cleared. |
 | **`globalState`** | Contextual Feature Discovery | Simple boolean flags to remember if you dismissed a specific UI hint (e.g., `discovery.formatterRule.dismissed`). | Run the `Gherkin PowerTools: Reset Feature Recommendations` command. |
-| **Clipboard** | Diagnostic Reports | Only written when you explicitly click "Copy Sanitized Report". Paths are sanitized to hide local usernames. | N/A (Standard OS clipboard action) |
+| **Clipboard** | Diagnostic Reports & Execution Summaries | Written only when you click "Copy Sanitized Report", "Copy Summary", or "Copy Stack". Reports and summaries redact known secrets/home paths and escape Markdown/HTML. | N/A (Standard OS clipboard action) |
 
 ## 5. Reporting a Vulnerability
 

@@ -19,8 +19,18 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: An active `.feature` file.
 - **Input**: None.
-- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) safe diagnostic Quick Fixes (`missing-colon`, `invalid-keyword`, and `scenario-with-examples`) across the entire active document without breaking undo history.
+- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) safe diagnostic Quick Fixes (`missing-colon`, `invalid-keyword`, `scenario-with-examples`, and closing-pipe-only `table-inconsistency` rows where all expected cells are present) across the entire active document without breaking undo history. Missing or extra table cells remain manual Quick Fixes.
 - **Default shortcut**: Depends on VS Code's `editor.action.fixAll` shortcut.
+
+---
+
+## Create All Missing Step Definitions
+- **Identifier**: `gherkinPowerTools.createAllMissingStepDefinitions`
+- **Where it appears**: Command Palette, Command Center (<kbd>Alt+Shift+G</kbd>), and Quick Fix menu (<kbd>Ctrl+.</kbd>) when 2 or more unique `undefined-step` diagnostics exist in the active `.feature` file.
+- **Required context**: An active `.feature` file in a trusted workspace.
+- **Input**: Prompts for a target Python step file when multiple step files exist (or offers to create one when none exists).
+- **Result**: Deduplicates all current-version `undefined-step` diagnostics in the active `.feature` file (resolving dialect `And`/`But`/`*` continuations to their semantic Python decorator types), generates stubs adapted to the target file's active `use_step_matcher(...)`, refreshes `SymbolCache`, and publishes `stepFileChanged` so diagnostics clear immediately.
+- **Default shortcut**: None.
 
 ---
 
@@ -88,7 +98,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 ## Show Impact Details
 - **Identifier**: `gherkinPowerTools.showImpactDetails`
 - **Where it appears**: CodeLens directly above Python step definitions (also contributed in Command Palette).
-- **Required context**: A configured Python Behave workspace and `gherkinPowerTools.impactAnalysis.enabled` must be true.
+- **Required context**: A configured Python Behave or `pytest-bdd` workspace and `gherkinPowerTools.impactAnalysis.enabled` must be true.
 - **Input**: Clicking the CodeLens above a step definition.
 - **Result**: Opens a QuickPick menu listing all scenarios that use the selected step definition. Selecting a scenario navigates you directly to it.
 - **Default shortcut**: None.
@@ -141,7 +151,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: None.
 - **Input**: None.
-- **Result**: Resets the extension's first-run state and triggers the workspace discovery process again, showing the welcome notification if a Python Behave project is detected.
+- **Result**: Resets the extension's first-run state and triggers the workspace discovery process again, showing the welcome notification if a Python Behave or `pytest-bdd` project is detected.
 - **Default shortcut**: None.
 
 ---
@@ -176,13 +186,14 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ---
 
-## Edit Behave args & Run
+## Edit Test Arguments…
 - **Identifier**: `gherkinPowerTools.testExplorerEditAndRun`
 - **Where it appears**: Testing Sidebar Title Menu (hidden from Command Palette).
 - **Required context**: Active Testing view.
-- **Input**: Opens an interactive dialog to enter Behave arguments (e.g., `--tags=@wip`).
-- **Result**: Prompts to save non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` (**Save to Workspace**), apply them in memory for the current workspace folder and framework (**Just for this session**), or clear an active override (**Reset to Workspace Settings**). Secrets are never persisted to settings. Does not automatically trigger a test run.
-- **Related setting**: `gherkinPowerTools.behave.additionalArguments`
+- **Input**: Resolves the active editor's workspace folder (or prompts with a workspace folder picker in multi-root workspaces when no unambiguous editor is active) and opens an interactive dialog showing the resolved framework (`Behave` or `pytest-bdd`) and folder name to enter additional runner arguments (for example `--tags=@wip` for Behave or `-k checkout -m smoke` for `pytest-bdd`).
+- **Result**: Prompts to save non-sensitive arguments to the active framework's workspace setting (`gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` via **Save to Workspace**), apply them in memory for the selected folder and framework (**Just for this session**), or clear an override (**Reset to Workspace Settings**).
+  Secrets are never persisted to settings, and this command only edits arguments without launching a test run.
+- **Related setting**: `gherkinPowerTools.behave.additionalArguments`, `gherkinPowerTools.pytest.additionalArguments`
 - **Default shortcut**: None.
 
 ---
@@ -213,7 +224,7 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 
 ### Run Feature
 - **Identifier**: `gherkinPowerTools.runFeature`
-- **Result**: Executes the entire `.feature` file using Python Behave.
+- **Result**: Executes the entire `.feature` file using the workspace folder's resolved Python BDD runner (Behave or `pytest-bdd`).
 
 ### Run Scenario
 - **Identifier**: `gherkinPowerTools.runScenario`
@@ -221,16 +232,16 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 
 ### Debug Feature
 - **Identifier**: `gherkinPowerTools.debugFeature`
-- **Result**: Launches the Python debugger, attaching it to the Behave execution of the `.feature` file. Allows stopping at breakpoints in step definitions.
+- **Result**: Launches the Python debugger (`debugpy`), attaching it to the Behave or `pytest-bdd` execution of the `.feature` file so execution pauses at breakpoints in step definitions or fixtures.
 
 ### Debug Scenario
 - **Identifier**: `gherkinPowerTools.debugScenario`
 - **Result**: Launches the Python debugger for a single Scenario or Scenario Outline.
 
-### Edit Feature / Edit Scenario
+### Edit Feature Test Arguments… / Edit Scenario Test Arguments…
 - **Identifiers**: `gherkinPowerTools.runFeatureWithArgs` / `gherkinPowerTools.runScenarioWithArgs`
-- **Titles**: `Edit Feature...` / `Edit Scenario...`
-- **Result**: Interactively prompts for custom CLI arguments before running or debugging the target test.
+- **Titles**: `Edit Feature Test Arguments…` / `Edit Scenario Test Arguments…`
+- **Result**: Opens the edit-only runner arguments dialog for the resolved workspace folder and framework (`Behave` or `pytest-bdd`), prompting for a folder first in multi-root workspaces when no unambiguous editor is active. Updates session memory or Workspace Settings for future runs without launching a test process.
 
 ---
 

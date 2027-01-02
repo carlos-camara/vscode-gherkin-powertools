@@ -1,11 +1,31 @@
 import { dialectService } from './dialect';
+import {
+    extractOutlinePlaceholders,
+    interpolateBehaveOutlineText,
+    interpolateSinglePassOutlineText
+} from './outlineInterpolation';
 
 export type EffectiveStepOrigin = 'feature_background' | 'rule_background' | 'scenario';
 export type EffectiveSemanticStepType = 'given' | 'when' | 'then' | 'step';
+export type OutlinePreviewFramework = 'behave' | 'pytest-bdd' | 'ambiguous';
+export type BackgroundInterpolationMode =
+    | 'interpolated'
+    | 'literal'
+    | 'uncertain_behave_version'
+    | 'ambiguous_framework';
+
+export interface OutlineRowExpansionOptions {
+    readonly language?: string;
+    readonly framework?: OutlinePreviewFramework;
+    /** Optional already-known Behave version (e.g. "1.2.6" or "1.3.3"). Never triggers Python execution. */
+    readonly behaveVersion?: string;
+}
 
 export interface EffectiveStep {
     readonly keyword: string;
     readonly text: string;
+    /** Original source step text before Examples interpolation (preserved for declared vs executed clarity). */
+    readonly declaredText?: string;
     readonly line: number;
     readonly origin: EffectiveStepOrigin;
     readonly inherited: boolean;
@@ -44,6 +64,11 @@ export interface EffectiveOutlineRowExpansion {
     readonly rowIndex: number;
     readonly rowLine: number;
     readonly effectiveTags: readonly string[];
+    readonly framework: OutlinePreviewFramework;
+    readonly behaveVersion?: string;
+    readonly backgroundInterpolationMode: BackgroundInterpolationMode;
+    readonly interpolationWarning?: string;
+    readonly missingPlaceholders: readonly string[];
     readonly featureBackgroundSteps: readonly EffectiveStep[];
     readonly ruleBackgroundSteps: readonly EffectiveStep[];
     readonly authoredSteps: readonly EffectiveStep[];
@@ -63,10 +88,13 @@ function extractTagNames(tags: unknown): string[] {
     return out;
 }
 
-function mergeUniqueTags(...groups: readonly (readonly string[])[]): string[] {
+export function mergeUniqueTags(...groups: readonly (readonly string[] | undefined)[]): string[] {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const group of groups) {
+        if (!group) {
+            continue;
+        }
         for (const tag of group) {
             if (!seen.has(tag)) {
                 seen.add(tag);
@@ -118,13 +146,28 @@ function buildEffectiveStepsForBlock(
     return steps;
 }
 
-function replaceOutlinePlaceholders(text: string, substitutions: ReadonlyMap<string, string>): string {
-    if (!text || !text.includes('<')) {
-        return text;
+function parseBehaveInterpolatesBackground(version?: string): boolean | undefined {
+    if (!version || typeof version !== 'string') {
+        return undefined;
     }
-    return text.replace(/<([^<>]+)>/g, (full, key: string) =>
-        substitutions.has(key) ? substitutions.get(key)! : full
-    );
+    const match = /^(\d+)\.(\d+)/.exec(version.trim());
+    if (!match) {
+        return undefined;
+    }
+    const major = parseInt(match[1], 10);
+    const minor = parseInt(match[2], 10);
+    if (!Number.isFinite(major) || !Number.isFinite(minor)) {
+        return undefined;
+    }
+    return major > 1 || (major === 1 && minor >= 3);
+}
+
+function stepHasMatchingPlaceholder(stepText: string, headerSet: ReadonlySet<string>): boolean {
+    if (!stepText.includes('<') || headerSet.size === 0) {
+        return false;
+    }
+    const placeholders = extractOutlinePlaceholders(stepText);
+    return placeholders.some(name => headerSet.has(name));
 }
 
 /**
@@ -271,19 +314,22 @@ export function expandFeatureScenarios(
 
 /**
  * Expands a specific Scenario Outline `Examples` data row (given a 0-based line number)
- * into its full effective step sequence: `Feature Background` (verbatim) -> enclosing
- * `Rule Background` (verbatim) -> interpolated authored Scenario Outline steps.
+ * into its effective step sequence (`Feature Background` -> enclosing `Rule Background` ->
+ * authored Scenario Outline steps), matching the interpolation semantics of the resolved
+ * execution framework without invoking any external interpreter.
  */
 export function expandOutlineRowEffectiveSteps(
     docAST: any,
     zeroBasedLine: number,
-    options?: { language?: string }
+    options?: OutlineRowExpansionOptions
 ): EffectiveOutlineRowExpansion | null {
     const feature = docAST?.feature;
     if (!feature || !Array.isArray(feature.children)) {
         return null;
     }
 
+    const framework: OutlinePreviewFramework = options?.framework ?? 'behave';
+    const behaveVersion = options?.behaveVersion?.trim() || undefined;
     const targetOneBasedLine = zeroBasedLine + 1;
     const expandedScenarios = expandFeatureScenarios(docAST, options);
     const expandedByLine = new Map<number, EffectiveScenario>();
@@ -316,6 +362,7 @@ export function expandOutlineRowEffectiveSteps(
 
         for (const ex of scenario.examples) {
             const headers: string[] = (ex?.tableHeader?.cells || []).map((c: any) => String(c?.value ?? ''));
+            const headerSet = new Set<string>(headers.filter(Boolean));
             const rows: any[] = ex?.tableBody || [];
             const exTags = extractTagNames(ex?.tags);
             const exampleGroupName = typeof ex?.name === 'string' && ex.name.trim() ? ex.name.trim() : undefined;
@@ -326,21 +373,87 @@ export function expandOutlineRowEffectiveSteps(
                     continue;
                 }
                 const values: string[] = (row.cells || []).map((c: any) => String(c?.value ?? ''));
-                const substitutions = new Map<string, string>();
-                for (let c = 0; c < headers.length; c++) {
-                    substitutions.set(headers[c], values[c] ?? '');
+
+                const missingPlaceholderSet = new Set<string>();
+                for (const step of expanded.authoredSteps) {
+                    for (const ph of extractOutlinePlaceholders(step.text)) {
+                        if (!headerSet.has(ph)) {
+                            missingPlaceholderSet.add(ph);
+                        }
+                    }
                 }
+                const missingPlaceholders = Array.from(missingPlaceholderSet);
 
-                const renderedScenarioName = replaceOutlinePlaceholders(
-                    expanded.scenarioName || 'Unnamed Scenario',
-                    substitutions
-                );
+                const hasMatchingBgPlaceholder =
+                    expanded.featureBackgroundSteps.some(s => stepHasMatchingPlaceholder(s.text, headerSet)) ||
+                    expanded.ruleBackgroundSteps.some(s => stepHasMatchingPlaceholder(s.text, headerSet));
 
-                // In Gherkin/Behave, Background steps run verbatim while only authored Scenario Outline steps interpolate <placeholders>.
-                const interpolatedAuthored: EffectiveStep[] = expanded.authoredSteps.map(step => ({
+                const withDeclared = (step: EffectiveStep, renderedText: string): EffectiveStep => ({
                     ...step,
-                    text: replaceOutlinePlaceholders(step.text, substitutions)
-                }));
+                    declaredText: step.text,
+                    text: renderedText
+                });
+
+                let renderedScenarioName = expanded.scenarioName || 'Unnamed Scenario';
+                let featureBgSteps: EffectiveStep[];
+                let ruleBgSteps: EffectiveStep[];
+                let authoredSteps: EffectiveStep[];
+                let backgroundInterpolationMode: BackgroundInterpolationMode;
+                let interpolationWarning: string | undefined;
+
+                if (framework === 'ambiguous') {
+                    // Ambiguous framework ownership: keep declared source text without promising runtime parity
+                    backgroundInterpolationMode = 'ambiguous_framework';
+                    interpolationWarning =
+                        'Ambiguous framework ownership (Behave vs pytest-bdd): showing declared source steps without assuming runtime interpolation equivalence.';
+                    featureBgSteps = expanded.featureBackgroundSteps.map(s => withDeclared(s, s.text));
+                    ruleBgSteps = expanded.ruleBackgroundSteps.map(s => withDeclared(s, s.text));
+                    authoredSteps = expanded.authoredSteps.map(s => withDeclared(s, s.text));
+                } else if (framework === 'pytest-bdd') {
+                    // pytest-bdd 8.x/9.x: single-pass substitution across Feature BG, Rule BG, and authored steps
+                    backgroundInterpolationMode = 'interpolated';
+                    renderedScenarioName = interpolateSinglePassOutlineText(renderedScenarioName, headers, values);
+                    featureBgSteps = expanded.featureBackgroundSteps.map(s =>
+                        withDeclared(s, interpolateSinglePassOutlineText(s.text, headers, values))
+                    );
+                    ruleBgSteps = expanded.ruleBackgroundSteps.map(s =>
+                        withDeclared(s, interpolateSinglePassOutlineText(s.text, headers, values))
+                    );
+                    authoredSteps = expanded.authoredSteps.map(s =>
+                        withDeclared(s, interpolateSinglePassOutlineText(s.text, headers, values))
+                    );
+                } else {
+                    // Behave: column-order sequential substitution on authored steps; Background depends on version (1.2.x vs 1.3+)
+                    renderedScenarioName = interpolateBehaveOutlineText(renderedScenarioName, headers, values);
+                    authoredSteps = expanded.authoredSteps.map(s =>
+                        withDeclared(s, interpolateBehaveOutlineText(s.text, headers, values))
+                    );
+
+                    const behaveInterpolatesBg = parseBehaveInterpolatesBackground(behaveVersion);
+                    if (behaveInterpolatesBg === true) {
+                        backgroundInterpolationMode = 'interpolated';
+                        featureBgSteps = expanded.featureBackgroundSteps.map(s =>
+                            withDeclared(s, interpolateBehaveOutlineText(s.text, headers, values))
+                        );
+                        ruleBgSteps = expanded.ruleBackgroundSteps.map(s =>
+                            withDeclared(s, interpolateBehaveOutlineText(s.text, headers, values))
+                        );
+                    } else if (behaveInterpolatesBg === false) {
+                        backgroundInterpolationMode = 'literal';
+                        featureBgSteps = expanded.featureBackgroundSteps.map(s => withDeclared(s, s.text));
+                        ruleBgSteps = expanded.ruleBackgroundSteps.map(s => withDeclared(s, s.text));
+                    } else {
+                        featureBgSteps = expanded.featureBackgroundSteps.map(s => withDeclared(s, s.text));
+                        ruleBgSteps = expanded.ruleBackgroundSteps.map(s => withDeclared(s, s.text));
+                        if (hasMatchingBgPlaceholder) {
+                            backgroundInterpolationMode = 'uncertain_behave_version';
+                            interpolationWarning =
+                                'Behave version is unknown (hover does not run Python): Background steps show declared source text because Behave 1.2.x keeps Background placeholders literal while Behave 1.3+ interpolates them.';
+                        } else {
+                            backgroundInterpolationMode = 'literal';
+                        }
+                    }
+                }
 
                 return {
                     featureName: expanded.featureName,
@@ -351,14 +464,15 @@ export function expandOutlineRowEffectiveSteps(
                     rowIndex: rIdx,
                     rowLine: targetOneBasedLine,
                     effectiveTags: mergeUniqueTags(expanded.effectiveTags, exTags),
-                    featureBackgroundSteps: expanded.featureBackgroundSteps,
-                    ruleBackgroundSteps: expanded.ruleBackgroundSteps,
-                    authoredSteps: interpolatedAuthored,
-                    effectiveSteps: [
-                        ...expanded.featureBackgroundSteps,
-                        ...expanded.ruleBackgroundSteps,
-                        ...interpolatedAuthored
-                    ]
+                    framework,
+                    ...(behaveVersion ? { behaveVersion } : {}),
+                    backgroundInterpolationMode,
+                    ...(interpolationWarning ? { interpolationWarning } : {}),
+                    missingPlaceholders,
+                    featureBackgroundSteps: featureBgSteps,
+                    ruleBackgroundSteps: ruleBgSteps,
+                    authoredSteps,
+                    effectiveSteps: [...featureBgSteps, ...ruleBgSteps, ...authoredSteps]
                 };
             }
         }

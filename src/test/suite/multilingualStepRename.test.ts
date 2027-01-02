@@ -13,6 +13,9 @@ import {
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import { dialectService } from '../../dialect';
+import { parseExecuteSteps } from '../../tokenizer';
+import { resolvePytestBddPatternAtPosition } from '../../frameworks/pytestBddRefactoring';
+import { GherkinContextService } from '../../activation/contextService';
 
 function createInMemoryDoc(uri: vscode.Uri, text: string, languageId: string): vscode.TextDocument {
     const lines = text.split(/\r?\n/);
@@ -517,5 +520,70 @@ suite('Multilingual Step Rename & Outline Placeholder Preservation Test Suite', 
             graph.dispose();
             cache.dispose();
         }
+    });
+
+    test('parseExecuteSteps handles localized and * steps, GherkinContextService enables context menu on localized steps, and pytest-bdd prepareRename rejects cursor outside pattern string', () => {
+        // 1. parseExecuteSteps supports Spanish, German, French, and `*` steps
+        const pyWithExecute = [
+            'def step_combo(context):',
+            '    context.execute_steps("""',
+            '        Dado un carrito vacío',
+            '        Wenn ich bezahle',
+            '        * un paso comodín',
+            '    """)',
+            ''
+        ].join('\n');
+        const blocks = parseExecuteSteps(pyWithExecute);
+        assert.strictEqual(blocks.length, 1);
+        assert.deepStrictEqual(
+            blocks[0].map(s => [s.keyword, s.text]),
+            [
+                ['Dado', 'un carrito vacío'],
+                ['Wenn', 'ich bezahle'],
+                ['*', 'un paso comodín']
+            ]
+        );
+
+        // 2. GherkinContextService sets isCursorOnStep=true for localized Spanish steps
+        const execStub = sandbox.stub(vscode.commands, 'executeCommand').resolves(undefined);
+        const ctxService = new GherkinContextService();
+        try {
+            const esDoc = createInMemoryDoc(
+                vscode.Uri.file(path.join(tmpDir, 'menu_es.feature')),
+                '# language: es\nCaracterística: C\n  Escenario: E\n    Dado un paso\n',
+                'feature'
+            );
+            (ctxService as unknown as { updateCursorContext: (e: vscode.TextEditor) => void }).updateCursorContext({
+                document: esDoc,
+                selection: new vscode.Selection(3, 8, 3, 8)
+            } as unknown as vscode.TextEditor);
+            assert.ok(
+                execStub.calledWith('setContext', 'gherkinPowerTools.isCursorOnStep', true),
+                'Context menu key isCursorOnStep must be true on localized Dado step'
+            );
+        } finally {
+            ctxService.dispose();
+        }
+
+        // 3. resolvePytestBddPatternAtPosition rejects cursor on @given(, parsers.parse(, or target_fixture=
+        const pyMod = [
+            'from pytest_bdd import given, parsers',
+            '@given(parsers.parse("user {name}"), target_fixture="active_user")',
+            'def step_user(name):',
+            '    return name',
+            ''
+        ].join('\n');
+        assert.strictEqual(resolvePytestBddPatternAtPosition(pyMod, 1, 2).kind, 'outside', 'Cursor on @given must be rejected');
+        assert.strictEqual(resolvePytestBddPatternAtPosition(pyMod, 1, 10).kind, 'outside', 'Cursor on parsers.parse must be rejected');
+        assert.strictEqual(
+            resolvePytestBddPatternAtPosition(pyMod, 1, pyMod.split('\n')[1].indexOf('active_user') + 2).kind,
+            'outside',
+            'Cursor on target_fixture value must not hijack step pattern rename'
+        );
+        assert.strictEqual(
+            resolvePytestBddPatternAtPosition(pyMod, 1, pyMod.split('\n')[1].indexOf('user {name}') + 2).kind,
+            'valid',
+            'Cursor inside pattern string must succeed'
+        );
     });
 });

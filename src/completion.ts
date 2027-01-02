@@ -9,6 +9,13 @@ import { unescapePythonStringLiteral } from './stepMatcher';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { SAFE_REGEX_LIMITS, safeRegexTest } from './utils/safeRegex';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
+import {
+    buildSafeFencedCodeBlock,
+    buildSafeInlineCodeSpan,
+    createUntrustedMarkdownString,
+    escapeMarkdownText
+} from './webview/security';
 
 function compareAscii(a: string, b: string): number {
     return a < b ? -1 : a > b ? 1 : 0;
@@ -315,19 +322,22 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
     private contextCache: CompletionContextCache;
     private featureCache?: FeatureCache;
     private environmentIndex?: EnvironmentIndexService;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
     constructor(
         symbolCache: SymbolCache,
         rankingService: CompletionRankingService,
         contextCache: CompletionContextCache,
         featureCache?: FeatureCache,
-        environmentIndex?: EnvironmentIndexService
+        environmentIndex?: EnvironmentIndexService,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
     ) {
         this.symbolCache = symbolCache;
         this.rankingService = rankingService;
         this.contextCache = contextCache;
         this.featureCache = featureCache;
         this.environmentIndex = environmentIndex;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async provideCompletionItems(
@@ -413,6 +423,30 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
 
         // Determine semantic type of the current step
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
+
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token.isCancellationRequested) {
+                return undefined;
+            }
+            if (routing.decision === 'pytest-bdd') {
+                const items = await this.pytestBddEditor.provideCompletions(
+                    document,
+                    position,
+                    semanticType,
+                    typedText,
+                    routing.snapshot,
+                    token
+                );
+                for (const item of items) {
+                    item.range = replaceRange;
+                }
+                return items;
+            }
+            if (routing.decision === 'ambiguous') {
+                return [];
+            }
+        }
 
         let definitions: StepDefinition[];
         let isIncomplete = false;
@@ -562,8 +596,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 item.detail = `(behave) ${typeLabel} (${defCount} matching definitions)`;
             }
 
-            const doc = new vscode.MarkdownString();
-            doc.supportThemeIcons = true;
+            const doc = createUntrustedMarkdownString(true);
 
             if (defCount > 1) {
                 doc.appendMarkdown(`**Ambiguous Definitions (${defCount})**\n\n`);
@@ -580,10 +613,10 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                     else if (def.type === 'when') icon = 'symbol-method';
                     else if (def.type === 'then') icon = 'symbol-constant';
                     
-                    doc.appendMarkdown(`$(${icon}) **${def.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${displayLink} &nbsp;•&nbsp; $(gear) \`${def.matcherType}\`\n\n`);
+                    doc.appendMarkdown(`$(${icon}) **${buildSafeInlineCodeSpan(def.functionName || 'step_impl')}** &nbsp;•&nbsp; $(file) ${displayLink} &nbsp;•&nbsp; $(gear) ${buildSafeInlineCodeSpan(def.matcherType)}\n\n`);
                     
                     if (!(def as any).evaluable && (def as any).evaluable !== undefined) {
-                        doc.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${(def as any).compilationError || 'Dynamic expression is not supported'}\n\n`);
+                        doc.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${escapeMarkdownText((def as any).compilationError || 'Dynamic expression is not supported')}\n\n`);
                     }
                     
                     const quote = def.rawPattern.includes('\n') ? '"""' : "'";
@@ -599,10 +632,10 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 else if (def.type === 'when') icon = 'symbol-method';
                 else if (def.type === 'then') icon = 'symbol-constant';
                 
-                doc.appendMarkdown(`$(${icon}) **${def.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${displayLink} &nbsp;•&nbsp; $(gear) \`${def.matcherType}\`\n\n`);
+                doc.appendMarkdown(`$(${icon}) **${buildSafeInlineCodeSpan(def.functionName || 'step_impl')}** &nbsp;•&nbsp; $(file) ${displayLink} &nbsp;•&nbsp; $(gear) ${buildSafeInlineCodeSpan(def.matcherType)}\n\n`);
                 
                 if (!(def as any).evaluable && (def as any).evaluable !== undefined) {
-                    doc.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${(def as any).compilationError || 'Dynamic expression is not supported'}\n\n`);
+                    doc.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${escapeMarkdownText((def as any).compilationError || 'Dynamic expression is not supported')}\n\n`);
                 }
                 
                 const quote = def.rawPattern.includes('\n') ? '"""' : "'";
@@ -808,10 +841,24 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             return candidate;
         };
 
-        // 1. Behave environment.py fixtures and lifecycle hooks (strictly scoped to the owning workspace root)
+        // 1. Behave environment.py fixtures and lifecycle hooks (strictly scoped to Behave-owned roots)
         let envSymbols: EnvironmentSymbol[] = [];
         let isIncomplete = false;
-        if (this.environmentIndex) {
+        let skipBehaveEnv = false;
+        if (this.pytestBddEditor) {
+            try {
+                const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+                if (token.isCancellationRequested) {
+                    return [];
+                }
+                if (routing.decision === 'pytest-bdd' || routing.decision === 'ambiguous') {
+                    skipBehaveEnv = true;
+                }
+            } catch {
+                // Leave Behave env lookup intact if routing probe fails
+            }
+        }
+        if (this.environmentIndex && !skipBehaveEnv) {
             try {
                 envSymbols = await this.environmentIndex.getAllSymbols(document.uri);
             } catch {
@@ -920,23 +967,23 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 item.detail = 'Document tag';
             }
 
-            const md = new vscode.MarkdownString();
+            const md = createUntrustedMarkdownString();
             const docSections: string[] = [];
 
             for (const f of candidate.fixtures) {
                 const loc = `${SourceLocationPresenter.formatPath(f.uri)}:${f.line + 1}`;
-                let section = `**Behave Fixture** \`@fixture.${f.name}\`\n\n*Defined in* \`${loc}\``;
+                let section = `**Behave Fixture** ${buildSafeInlineCodeSpan(`@fixture.${f.name}`)}\n\n*Defined in* ${buildSafeInlineCodeSpan(loc)}`;
                 if (f.documentation) {
-                    section += `\n\n${f.documentation}`;
+                    section += `\n\n${buildSafeFencedCodeBlock(f.documentation, 'text')}`;
                 }
                 docSections.push(section);
             }
 
             for (const h of candidate.hooks) {
                 const loc = `${SourceLocationPresenter.formatPath(h.uri)}:${h.line + 1}`;
-                let section = `**Behave Hook** \`def ${h.name}(...)\`\n\n*Defined in* \`${loc}\``;
+                let section = `**Behave Hook** ${buildSafeInlineCodeSpan(`def ${h.name}(...)`)}\n\n*Defined in* ${buildSafeInlineCodeSpan(loc)}`;
                 if (h.documentation) {
-                    section += `\n\n${h.documentation}`;
+                    section += `\n\n${buildSafeFencedCodeBlock(h.documentation, 'text')}`;
                 }
                 docSections.push(section);
             }

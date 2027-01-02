@@ -320,6 +320,9 @@ suite('Light, Dark & High Contrast Theme Validation Suite', () => {
             assert.strictEqual(createdChartConfig.options.scales.y.grid.color, expected.border);
             assert.strictEqual(createdChartConfig.options.scales.y.ticks.color, expected.fg);
             assert.strictEqual(createdChartConfig.options.plugins.legend.labels.color, expected.fg);
+            assert.ok(createdChartConfig.options.plugins.tooltip, 'Chart tooltip options must be themed');
+            assert.strictEqual(createdChartConfig.options.plugins.tooltip.bodyColor, expected.fg);
+            assert.strictEqual(createdChartConfig.options.plugins.tooltip.borderColor, expected.border);
         }
 
         assert.deepStrictEqual(chartUpdateModes, ['none', 'none', 'none', 'none'], 'Each live theme transition should repaint chart via update("none")');
@@ -366,8 +369,10 @@ suite('Light, Dark & High Contrast Theme Validation Suite', () => {
         assert.ok(inspectorCss.includes('body.vscode-high-contrast .map-cell.skipped'));
         assert.ok(inspectorCss.includes('body.vscode-high-contrast-light .map-cell.cancelled'));
         assert.ok(inspectorCss.includes('body.vscode-high-contrast .map-cell.pending'));
+        assert.ok(inspectorCss.includes('body.vscode-high-contrast .map-popover'));
         assert.ok(inspectorCss.includes('border-style: dashed;'));
         assert.ok(inspectorCss.includes('border-style: dotted;'));
+        assert.ok(dashboardHtml.includes('body.vscode-high-contrast .anti-pattern-badge'), 'Dashboard anti-pattern badges must define explicit High Contrast borders');
     });
 
     test('Disabled controls: accessible contrast, dashed border, cursor:not-allowed, and High Contrast / forced-colors rules', () => {

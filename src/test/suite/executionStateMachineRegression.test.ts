@@ -21,6 +21,9 @@ import {
     isTerminalStepStatus
 } from '../../executionInspector/models';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
+import { PytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
+import { normalizePytestBddCollectionPayload } from '../../frameworks/pytestBddCollection';
+import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import {
     ExecutionAdapter,
@@ -30,6 +33,7 @@ import {
 } from '../../executionInspector/adapter';
 import { GherkinTestController } from '../../testController';
 import { ConfigurationService } from '../../configuration';
+import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
 import { classifyOverviewState } from '../../executionInspector/webview/emptyErrorStates';
 import { buildInspectorSnapshot } from '../../executionInspector/webview/viewModels';
 
@@ -617,6 +621,251 @@ suite('Execution State Machine & Native Finalization Regression Suite', () => {
             assertTerminalRunInvariants(okRun, 'native-healthy-recovery');
         } finally {
             controller.dispose();
+            store.dispose();
+            configDiags.dispose();
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+
+    test('Incomplete unknown scenario outcome upgrades run_finished from passed to errored', () => {
+        const store = new ExecutionResultStore();
+        try {
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'run-unknown-upgrade',
+                name: 'Unknown Upgrade Run',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: 'file:///ws',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 2,
+                timestamp: 1000
+            });
+            store.applyEvent({
+                type: 'scenario_started',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-pass',
+                featureName: 'Core',
+                featureUri: 'file:///ws/features/core.feature',
+                scenarioName: 'Pass',
+                line: 2,
+                timestamp: 1010
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-pass',
+                status: 'passed',
+                endTime: 1020
+            });
+            store.applyEvent({
+                type: 'scenario_started',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-unknown',
+                featureName: 'Core',
+                featureUri: 'file:///ws/features/core.feature',
+                scenarioName: 'Incomplete',
+                line: 6,
+                timestamp: 1025
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-unknown',
+                status: 'unknown',
+                endTime: 1030
+            });
+            store.applyEvent({
+                type: 'run_finished',
+                runId: 'run-unknown-upgrade',
+                status: 'passed',
+                timestamp: 1040
+            });
+
+            const run = store.getRun('run-unknown-upgrade')!;
+            assert.strictEqual(run.status, 'errored', 'Run with an unknown scenario must never finalize as passed');
+            assert.ok(run.lateDiagnostics?.some(d => d.eventType === 'run_finished'));
+            assertTerminalRunInvariants(run, 'unknown-scenario-upgrade');
+        } finally {
+            store.dispose();
+        }
+    });
+
+    test('Native GherkinTestController finalization lockstep with PytestBddExecutionAdapter on cancel, exit 5, and zero-event exit 0', async () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-sm-pytest-'));
+        const featPath = path.join(tempDir, 'features', 'auth.feature');
+        const testPath = path.join(tempDir, 'tests', 'test_auth.py');
+        fs.mkdirSync(path.dirname(featPath), { recursive: true });
+        fs.mkdirSync(path.dirname(testPath), { recursive: true });
+        fs.writeFileSync(
+            featPath,
+            'Feature: Auth\n  Scenario: Sign in\n    Given a user\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            testPath,
+            'from pytest_bdd import scenarios\nscenarios("../features/auth.feature")\n',
+            'utf8'
+        );
+
+        const rootUri = vscode.Uri.file(tempDir);
+        const featUri = vscode.Uri.file(featPath);
+        const rootCanon = canonicalizeResourceUri(rootUri.toString());
+        const featCanon = canonicalizeResourceUri(featUri.toString());
+        const configDiags = vscode.languages.createDiagnosticCollection('sm-pytest-config');
+        const configService = new ConfigurationService(configDiags, {
+            load: async () => ({ framework: 'pytest-bdd' } as any)
+        });
+        const store = new ExecutionResultStore();
+        const origGetWsFolder = vscode.workspace.getWorkspaceFolder;
+        (vscode.workspace as any).getWorkspaceFolder = () => ({
+            uri: rootUri,
+            name: 'sm-pytest-root',
+            index: 0
+        });
+
+        let simMode: 'cancel' | 'exit5' | 'zero_events_ok' = 'exit5';
+        let spawnCount = 0;
+        let activeCts: vscode.CancellationTokenSource | undefined;
+
+        const pytestAdapter = new PytestBddExecutionAdapter({
+            extensionPath: path.resolve(__dirname, '../../../'),
+            isWorkspaceTrustedOverride: true,
+            explicitInterpreter: process.execPath,
+            spawnFn: (() => {
+                spawnCount++;
+                const { EventEmitter } = require('events');
+                const child = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.pid = 424242;
+                child.killed = false;
+                child.kill = () => {
+                    child.killed = true;
+                    setTimeout(() => child.emit('close', null, 'SIGTERM'), 5);
+                    return true;
+                };
+                setTimeout(() => {
+                    if (simMode === 'cancel') {
+                        activeCts?.cancel();
+                        child.emit('close', null, 'SIGTERM');
+                    } else if (simMode === 'exit5') {
+                        child.emit('close', 5, null);
+                    } else {
+                        child.emit('close', 0, null);
+                    }
+                }, 10);
+                return child;
+            }) as any
+        });
+        const registry = new ExecutionAdapterRegistry(pytestAdapter, [pytestAdapter]);
+        const editorService = new PytestBddEditorIntelligenceService(configService);
+        const controller = new GherkinTestController(
+            { subscriptions: [], extensionPath: path.resolve(__dirname, '../../../') } as unknown as vscode.ExtensionContext,
+            configService,
+            `sm-pytest-lockstep-${Date.now()}`,
+            store,
+            registry,
+            editorService
+        );
+
+        try {
+            await controller.indexFeatureFile(featUri);
+            const normalizedCol = normalizePytestBddCollectionPayload(
+                {
+                    schemaVersion: 1,
+                    exitStatus: 0,
+                    rootPath: tempDir,
+                    bddItems: [
+                        {
+                            nodeid: 'tests/test_auth.py::test_sign_in',
+                            modulePath: testPath,
+                            moduleRelPath: 'tests/test_auth.py',
+                            functionName: 'test_sign_in',
+                            functionLine: 2,
+                            featurePath: featPath,
+                            featureRelPath: 'features/auth.feature',
+                            featureName: 'Auth',
+                            scenarioName: 'Sign in',
+                            scenarioLine: 2,
+                            isOutline: false
+                        }
+                    ],
+                    ordinaryPytestItemCount: 0,
+                    deselectedBddCount: 0,
+                    deselectedOrdinaryCount: 0
+                },
+                {
+                    projectRootCanonicalUri: rootCanon,
+                    projectRootPath: tempDir,
+                    collectionId: 'sm-lockstep-col'
+                }
+            );
+            assert.strictEqual(normalizedCol.ok, true);
+            await controller.applyPytestBddCollectionReport(rootUri, (normalizedCol as { ok: true; report: any }).report);
+
+            const priv = controller as any;
+            const fileItem = priv.controller.items.get(featCanon) ??
+                Array.from(priv.controller.items as Iterable<[string, vscode.TestItem]>)[0]?.[1];
+            assert.ok(fileItem, 'Expected indexed pytest-bdd feature TestItem');
+            const scItem = priv.findItemByLineRecursive(fileItem, 2) as vscode.TestItem;
+            assert.ok(scItem, 'Expected indexed pytest-bdd scenario TestItem at line 2');
+
+            const runNative = async () => {
+                let endCount = 0;
+                const outcomes: string[] = [];
+                const origCreate = priv.controller.createTestRun.bind(priv.controller);
+                priv.controller.createTestRun = (req: vscode.TestRunRequest) => {
+                    const run = origCreate(req);
+                    run.passed = () => { outcomes.push('passed'); };
+                    run.failed = () => { outcomes.push('failed'); };
+                    run.errored = () => { outcomes.push('errored'); };
+                    run.skipped = () => { outcomes.push('skipped'); };
+                    run.end = () => { endCount++; };
+                    return run;
+                };
+                activeCts = new vscode.CancellationTokenSource();
+                try {
+                    await priv.runHandler(new vscode.TestRunRequest([scItem]), activeCts.token, 'run');
+                } finally {
+                    priv.controller.createTestRun = origCreate;
+                    activeCts.dispose();
+                    activeCts = undefined;
+                }
+                return { endCount, outcomes };
+            };
+
+            // 1. Exit code 5 (no tests collected) -> errored, single TestRun.end()
+            simMode = 'exit5';
+            const resExit5 = await runNative();
+            assert.strictEqual(spawnCount, 1, 'Exit code 5 test must actually spawn PytestBddExecutionAdapter');
+            assert.strictEqual(resExit5.endCount, 1, 'Exit code 5 must settle TestRun.end() exactly once');
+            const runExit5 = store.getLatestRun()!;
+            assert.strictEqual(runExit5.status, 'errored', `exit5 error=${runExit5.processError?.message}`);
+            assertTerminalRunInvariants(runExit5, 'pytest-native-exit5');
+
+            // 2. Exit code 0 with zero events -> errored (never false pass), single TestRun.end()
+            simMode = 'zero_events_ok';
+            const resZero = await runNative();
+            assert.strictEqual(spawnCount, 2, 'Zero-event exit 0 test must actually spawn PytestBddExecutionAdapter');
+            assert.strictEqual(resZero.endCount, 1, 'Zero-event exit 0 must settle TestRun.end() exactly once');
+            assert.strictEqual(resZero.outcomes.includes('passed'), false, 'Zero-event exit 0 must never mark native item passed');
+            const runZero = store.getLatestRun()!;
+            assert.strictEqual(runZero.status, 'errored', `zero error=${runZero.processError?.message}`);
+            assertTerminalRunInvariants(runZero, 'pytest-native-zero-events');
+
+            // 3. Mid-run cancellation -> cancelled, single TestRun.end()
+            simMode = 'cancel';
+            const resCancel = await runNative();
+            assert.strictEqual(spawnCount, 3, 'Cancel test must actually spawn PytestBddExecutionAdapter');
+            assert.strictEqual(resCancel.endCount, 1, 'Cancelled pytest-bdd run must settle TestRun.end() exactly once');
+            const runCancel = store.getLatestRun()!;
+            assert.strictEqual(runCancel.status, 'cancelled', `cancel error=${runCancel.processError?.message}`);
+            assertTerminalRunInvariants(runCancel, 'pytest-native-cancel');
+        } finally {
+            (vscode.workspace as any).getWorkspaceFolder = origGetWsFolder;
+            controller.dispose();
+            editorService.dispose();
             store.dispose();
             configDiags.dispose();
             fs.rmSync(tempDir, { recursive: true, force: true });

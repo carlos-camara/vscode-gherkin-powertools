@@ -1,9 +1,84 @@
 import json
 import os
+import re
 import sys
 import inspect
 import traceback
 from behave.formatter.base import Formatter
+
+_MAX_CONTEXT_VALUE_CHARS = 512
+_SENSITIVE_CONTEXT_KEY_RE = re.compile(
+    r"(?:password|passwd|passphrase|secret|api[\s_-]?key|access[\s_-]?key|auth[\s_-]?key|private[\s_-]?key|credential|authorization|cookie|bearer|jwt|vsce[\s_-]?pat|ovsx[\s_-]?pat|(?:^|[\s_.-])(?:pwd|pat)(?:$|[\s_.-])|(?:^|[\s_.-]|auth|access|refresh|session|csrf|xsrf|bearer|oauth|api|client|user|service|secret)[\s_-]?token(?:$|[\s_.-]))",
+    re.IGNORECASE,
+)
+_NON_SENSITIVE_TOKEN_METRIC_RE = re.compile(
+    r"(?:^(?:max|min|num|total|input|output|prompt|completion)[\s_-]?tokens?$|token[\s_-]?(?:count|limit|len|length|size|budget)$)",
+    re.IGNORECASE,
+)
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_PEM_TRUNCATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*")
+_URL_CRED_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)")
+_AUTH_HEADER_RE = re.compile(
+    r"(\b(?:Proxy-)?Authorization[\"']?\s*[:=]\s*['\"]?)(?:(Bearer|Basic|Digest|Token|ApiKey)\s+([^'\"\s\r\n,;}\]]+)|([^'\"\s\r\n,;}\]]+))(['\"]?)",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(\b(?:Set-)?Cookie[\"']?\s*[:=]\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n}\]]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b"
+)
+_KV_SECRET_RE = re.compile(
+    r"((?:^|[\s:'\",;&?({\[])[A-Za-z0-9_.-]{0,32}(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)[\"']?\s*[:=]\s*)('[^']*'|\"[^\"]*\"|[^\s'\";&)}\]]+)",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_context_key(key):
+    normalized = str(key or "").strip()
+    if not normalized or _NON_SENSITIVE_TOKEN_METRIC_RE.search(normalized):
+        return False
+    return bool(_SENSITIVE_CONTEXT_KEY_RE.search(normalized))
+
+
+def _redact_text(value, max_chars=_MAX_CONTEXT_VALUE_CHARS):
+    cleaned = str(value)
+    if "PRIVATE KEY-----" in cleaned:
+        cleaned = _PEM_BLOCK_RE.sub("<redacted-private-key>", cleaned)
+        cleaned = _PEM_TRUNCATED_RE.sub("<redacted-private-key>", cleaned)
+    cleaned = _URL_CRED_RE.sub(r"\1<redacted>\3", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(
+        lambda m: (
+            f"{m.group(1)}{m.group(2)} <redacted>{m.group(5)}"
+            if m.group(2)
+            else f"{m.group(1)}<redacted>{m.group(5)}"
+        ),
+        cleaned,
+    )
+    cleaned = _COOKIE_HEADER_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1 <redacted>", cleaned)
+    cleaned = _JWT_RE.sub("<redacted>", cleaned)
+    cleaned = _KNOWN_TOKEN_RE.sub("<redacted>", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1<redacted>", cleaned)
+    if max_chars and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + "... [truncated]"
+    return cleaned
+
+
+def _open_events_file_no_symlink(target_path):
+    if os.path.islink(target_path):
+        raise OSError("Refusing to write Behave events to a symbolic link.")
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if nofollow:
+        flags |= nofollow
+    fd = os.open(target_path, flags, 0o600)
+    return os.fdopen(fd, "a", encoding="utf-8")
 
 class VSCodeFormatter(Formatter):
     name = "vscode"
@@ -23,7 +98,7 @@ class VSCodeFormatter(Formatter):
         events_file = os.environ.get("VSCODE_BEHAVE_EVENTS_FILE")
         if events_file:
             try:
-                self._events_fp = open(events_file, "a", encoding="utf-8")
+                self._events_fp = _open_events_file_no_symlink(events_file)
             except OSError:
                 self._events_fp = None
         try:
@@ -310,9 +385,12 @@ class VSCodeFormatter(Formatter):
             for k in keys:
                 if k.startswith('_') or k in ignore_keys or k.startswith('@'):
                     continue
+                if _is_sensitive_context_key(k):
+                    snapshot[k] = "<redacted>"
+                    continue
                 v = getattr(ctx, k, None)
                 try:
-                    snapshot[k] = str(v)
+                    snapshot[k] = _redact_text(str(v), _MAX_CONTEXT_VALUE_CHARS)
                 except Exception:
                     snapshot[k] = "<unserializable>"
             return snapshot if snapshot else None

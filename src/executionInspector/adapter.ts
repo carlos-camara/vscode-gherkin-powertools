@@ -5,6 +5,14 @@ import {
     ExecutionCapabilities,
     NormalizedExecutionEvent
 } from './models';
+import type {
+    AmbiguousFrameworkOwnership,
+    ErrorFrameworkOwnership,
+    FrameworkOwnershipResult,
+    ResolvedFrameworkOwnership,
+    UnknownFrameworkOwnership
+} from '../frameworks/ownership';
+import type { HistoricalExecutionIdentitySnapshot } from '../frameworks/identities';
 
 /**
  * Framework-independent descriptor for an executable scenario or Scenario Outline
@@ -31,6 +39,10 @@ export interface ExecutionScenarioDescriptor {
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
+    runtimeNodeId?: string;
+    customParameterId?: string;
+    bindingName?: string;
+    executionIdentity?: HistoricalExecutionIdentitySnapshot;
 }
 
 /**
@@ -52,6 +64,10 @@ export interface ExecutionRunContext {
     readonly runId: string;
     readonly targetUri: vscode.Uri;
     readonly targetLine?: number;
+    /** Optional exact collected runtime invocation IDs (e.g., pytest nodeids) for adapters that execute by exact collection IDs. */
+    readonly targetNodeIds?: readonly string[];
+    /** Optional enclosing project root URI for nested/monorepo layouts. */
+    readonly projectRootUri?: vscode.Uri;
     readonly workspaceFolder?: vscode.WorkspaceFolder;
     readonly configService: ConfigurationService;
     readonly additionalArgs?: readonly string[];
@@ -62,8 +78,14 @@ export interface ExecutionRunContext {
         line: number | undefined,
         name: string | undefined
     ) => ExecutionScenarioDescriptor | undefined;
+    /** Resolves an executable scenario descriptor by exact collection-local runtime ID without display-name guessing. */
+    readonly resolveNodeId?: (runtimeNodeId: string) => ExecutionScenarioDescriptor | undefined;
     /** Emits a framework-independent normalized event consumed by both native Testing and Inspector. */
     readonly onEvent: (event: NormalizedExecutionEvent) => void;
+    /** Optional batched event hook allowing adapters to deliver a poll chunk with coalesced store notifications. */
+    readonly onEventBatch?: (events: readonly NormalizedExecutionEvent[]) => void;
+    /** Optional live memory-pressure callback reporting active adapter/event-queue bytes into the shared global budget. */
+    readonly onActiveOverheadBytes?: (bytes: number) => void;
     /** Emits raw terminal output text for the active target. */
     readonly onOutput: (text: string) => void;
     /** Reports structured startup, stream, or process failure diagnostics. */
@@ -110,6 +132,12 @@ export interface ExecutionAdapter {
     readonly errorCodeFenceLanguage?: string;
 
     /**
+     * Optional dynamic explanation when `capabilities.debugging` is currently `false`
+     * because host debug prerequisites (e.g., `ms-python.debugpy`) are unavailable.
+     */
+    getDebugUnavailableReason?(): string | undefined;
+
+    /**
      * Optional predicate used by `ExecutionAdapterRegistry` to match a target URI or
      * workspace root in mixed multi-root workspaces.
      */
@@ -130,6 +158,39 @@ export interface ExecutionAdapter {
      */
     debugTarget?(context: ExecutionRunContext): Promise<ExecutionTargetResult>;
 }
+
+/**
+ * Explicit ownership-aware execution adapter lookup outcome.
+ * Guarantees that `pytest-bdd` or any non-Behave selection, ambiguity, unknown
+ * project, or configuration error NEVER silently falls back to the default Behave adapter.
+ */
+export type ExecutionAdapterResolutionResult =
+    | {
+        readonly kind: 'resolved';
+        readonly adapter: ExecutionAdapter;
+        readonly ownership: ResolvedFrameworkOwnership;
+    }
+    | {
+        readonly kind: 'unregistered_framework';
+        readonly frameworkId: string;
+        readonly ownership: ResolvedFrameworkOwnership;
+        readonly message: string;
+    }
+    | {
+        readonly kind: 'ambiguous';
+        readonly ownership: AmbiguousFrameworkOwnership;
+        readonly message: string;
+    }
+    | {
+        readonly kind: 'unknown';
+        readonly ownership: UnknownFrameworkOwnership;
+        readonly message: string;
+    }
+    | {
+        readonly kind: 'error';
+        readonly ownership: ErrorFrameworkOwnership;
+        readonly message: string;
+    };
 
 /**
  * Resolves the appropriate `ExecutionAdapter` for a target URI / workspace root,
@@ -195,6 +256,75 @@ export class ExecutionAdapterRegistry {
     }
 
     /**
+     * Resolves a registered or fallback adapter by its normalized `frameworkKey`
+     * (or `id`), returning `undefined` when no adapter matches.
+     */
+    public resolveByFrameworkKey(frameworkKey: string): ExecutionAdapter | undefined {
+        const normalized = frameworkKey.trim().toLowerCase();
+        if (!normalized) {
+            return undefined;
+        }
+        for (const adapter of this.getAll()) {
+            if (
+                adapter.frameworkKey.trim().toLowerCase() === normalized ||
+                adapter.id.trim().toLowerCase() === normalized
+            ) {
+                return adapter;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * Resolves an `ExecutionAdapter` strictly from an explicit `FrameworkOwnershipResult`.
+     * Never silently falls back to `fallbackAdapter` (Behave) when ownership is resolved
+     * to an unregistered framework (such as `pytest-bdd` before adapter registration),
+     * ambiguous, unknown, or errored.
+     */
+    public resolveForOwnership(
+        ownership: FrameworkOwnershipResult
+    ): ExecutionAdapterResolutionResult {
+        if (ownership.status === 'resolved') {
+            const adapter = this.resolveByFrameworkKey(ownership.frameworkId);
+            if (!adapter) {
+                return {
+                    kind: 'unregistered_framework',
+                    frameworkId: ownership.frameworkId,
+                    ownership,
+                    message: `Framework '${ownership.frameworkId}' owns this target, but no execution adapter is registered for it. Execution will not fall back to ${this.fallbackAdapter.displayName}.`
+                };
+            }
+            return {
+                kind: 'resolved',
+                adapter,
+                ownership
+            };
+        }
+
+        if (ownership.status === 'ambiguous') {
+            return {
+                kind: 'ambiguous',
+                ownership,
+                message: ownership.remediation
+            };
+        }
+
+        if (ownership.status === 'unknown') {
+            return {
+                kind: 'unknown',
+                ownership,
+                message: ownership.remediation
+            };
+        }
+
+        return {
+            kind: 'error',
+            ownership,
+            message: ownership.remediation
+        };
+    }
+
+    /**
      * Returns registered adapters followed by the fallback adapter (deduplicated).
      */
     public getAll(): readonly ExecutionAdapter[] {
@@ -203,5 +333,21 @@ export class ExecutionAdapterRegistry {
             result.push(this.fallbackAdapter);
         }
         return result;
+    }
+
+    /**
+     * Idempotently disposes any registered or fallback adapters that expose a `dispose()` method.
+     */
+    public dispose(): void {
+        for (const adapter of this.getAll()) {
+            const disposable = adapter as ExecutionAdapter & { dispose?: () => void };
+            if (typeof disposable.dispose === 'function') {
+                try {
+                    disposable.dispose();
+                } catch {
+                    // Ignore best-effort adapter cleanup errors during shutdown
+                }
+            }
+        }
     }
 }

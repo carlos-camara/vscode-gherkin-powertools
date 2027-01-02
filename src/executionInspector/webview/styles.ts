@@ -10,6 +10,8 @@ export function getExecutionInspectorStyles(): string {
 :root {
     --ei-bg: var(--gpt-bg);
     --ei-surface: var(--gpt-surface);
+    --ei-surface-elevated: var(--gpt-surface);
+    --ei-surface-2: var(--gpt-card);
     --ei-card: var(--gpt-card);
     --ei-card-hover: var(--gpt-card-hover);
     --ei-fg: var(--gpt-fg);
@@ -43,6 +45,7 @@ export function getExecutionInspectorStyles(): string {
     --ei-radius: var(--gpt-radius-md);
     --ei-radius-lg: var(--gpt-radius-lg);
     --ei-ease: var(--gpt-ease);
+    --ei-font: var(--gpt-font-family);
     --ei-mono: var(--gpt-font-mono);
 }
 html, body {
@@ -245,7 +248,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
     border: 1px solid var(--ei-hairline-strong);
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28);
+    box-shadow: var(--gpt-shadow-lg);
     z-index: 100;
 }
 .run-picker-item {
@@ -289,13 +292,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
     font-variant-numeric: tabular-nums;
 }
 .run-select, .scenario-select, .compare-select {
-    appearance: none;
-    -webkit-appearance: none;
     background-color: var(--ei-input-bg);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 9px center;
-    background-size: 12px 12px;
     color: var(--ei-input-fg);
     border: 1px solid var(--ei-input-border);
     text-overflow: ellipsis;
@@ -306,7 +303,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 }
 .run-select {
     border-radius: 8px;
-    padding: 5px 28px 5px 10px;
+    padding: 5px 10px;
     max-width: 280px;
     min-width: 120px;
     font-size: 12px;
@@ -343,7 +340,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
     background: var(--ei-bg);
     color: var(--ei-fg);
     border-color: var(--ei-hairline);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    box-shadow: var(--gpt-shadow-sm);
     font-weight: 600;
 }
 .seg-badge {
@@ -465,7 +462,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
     margin-bottom: 14px;
 }
 @media (max-width: 960px) {
-    .hero-bento { grid-template-columns: 1fr; }
+    .hero-bento { grid-template-columns: minmax(0, 1fr); }
+    .hero-bento > * { min-width: 0; }
 }
 .hero-card {
     display: grid;
@@ -746,17 +744,26 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     justify-content: center;
     width: 19px;
     height: 19px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    font: inherit;
     border-radius: 999px;
     color: var(--ei-muted);
-    opacity: 0.52;
-    cursor: help;
+    opacity: 0.65;
+    cursor: pointer;
     transition: opacity 120ms var(--ei-ease), background 120ms var(--ei-ease), color 120ms var(--ei-ease);
 }
 .section-info-btn:hover,
-.section-info-btn:focus-visible {
+.section-info-btn:focus-visible,
+.section-info-btn[aria-expanded="true"] {
     opacity: 1;
     background: var(--ei-hover);
     color: var(--ei-fg);
+}
+.section-info-btn:focus-visible {
+    outline: 2px solid var(--ei-focus);
+    outline-offset: 2px;
 }
 .section-header-right {
     display: inline-flex;
@@ -940,7 +947,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     align-items: start;
 }
 @media (max-width: 980px) {
-    .overview-bento-row { grid-template-columns: 1fr; }
+    .overview-bento-row { grid-template-columns: minmax(0, 1fr); }
+    .overview-bento-row > * { min-width: 0; }
 }
 
 /* Floating frosted hover popover for Execution Map */
@@ -948,14 +956,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     position: fixed;
     z-index: 999;
     pointer-events: none;
-    max-width: 315px;
+    max-width: min(315px, calc(100vw - 16px));
     padding: 11px 13px;
     border-radius: 12px;
     background: color-mix(in srgb, var(--vscode-editorHoverWidget-background, var(--vscode-editor-background)) 92%, transparent);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
     border: 1px solid var(--ei-hairline-strong);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--gpt-shadow-lg);
     font-size: 12px;
     opacity: 0;
     transform: translateY(4px);
@@ -972,7 +980,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 }
 .timeline-sticky { position: sticky; top: 8px; }
 @media (max-width: 1040px) {
-    .timeline-split { grid-template-columns: 1fr; }
+    .timeline-split { grid-template-columns: minmax(0, 1fr); }
+    .timeline-split > * { min-width: 0; }
     .timeline-sticky { position: static; }
 }
 
@@ -1455,17 +1464,11 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     user-select: none;
 }
 .page-size-select {
-    appearance: none;
-    -webkit-appearance: none;
     background-color: var(--ei-input-bg);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 7px center;
-    background-size: 11px 11px;
     color: var(--ei-fg);
     border: 1px solid var(--ei-hairline);
     border-radius: 7px;
-    padding: 3px 23px 3px 8px;
+    padding: 3px 8px;
     font-size: 11px;
     font-weight: 500;
     cursor: pointer;
@@ -2433,10 +2436,11 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     }
 }
 @media (max-width: 760px) {
-    .failures-layout { grid-template-columns: 1fr; }
-    .timeline-axis { grid-template-columns: 1fr; }
+    .failures-layout { grid-template-columns: minmax(0, 1fr); }
+    .failures-layout > * { min-width: 0; }
+    .timeline-axis { grid-template-columns: minmax(0, 1fr); }
     .timeline-axis-ticks { grid-column: 1; }
-    .waterfall-row { grid-template-columns: 1fr 96px; }
+    .waterfall-row { grid-template-columns: minmax(0, 1fr) 96px; }
     .waterfall-track { grid-column: 1 / -1; }
 }
 .failure-list { display: flex; flex-direction: column; gap: 5px; max-height: 580px; overflow-y: auto; }
@@ -2737,6 +2741,32 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .empty-state h2 { margin: 14px 0 8px; font-size: 18px; letter-spacing: -0.025em; }
 .empty-state p { margin: 0 0 18px; color: var(--ei-muted); font-size: 13px; }
 
+button.insight-tile {
+    width: 100%;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+}
+.outline-search-wrap {
+    min-width: 210px;
+    max-width: 300px;
+}
+.output-drawer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+}
+.output-filter-input {
+    flex: 1 1 120px;
+    min-width: 0;
+    max-width: 210px;
+    padding: 3px 8px;
+}
+
 /* High-contrast & narrow-panel adaptations */
 body.vscode-high-contrast .unified-bar,
 body.vscode-high-contrast-light .unified-bar,
@@ -2752,12 +2782,34 @@ body.vscode-high-contrast .run-picker-trigger,
 body.vscode-high-contrast-light .run-picker-trigger,
 body.vscode-high-contrast .run-picker-menu,
 body.vscode-high-contrast-light .run-picker-menu,
+body.vscode-high-contrast .map-popover,
+body.vscode-high-contrast-light .map-popover,
 body.vscode-high-contrast .map-cell,
 body.vscode-high-contrast-light .map-cell,
+body.vscode-high-contrast .meta-pill,
+body.vscode-high-contrast-light .meta-pill,
+body.vscode-high-contrast .banner,
+body.vscode-high-contrast-light .banner,
 body.vscode-high-contrast .btn,
 body.vscode-high-contrast-light .btn {
     border-color: var(--vscode-contrastBorder, currentColor);
     box-shadow: none;
+}
+body.vscode-high-contrast .map-popover,
+body.vscode-high-contrast-light .map-popover {
+    background: var(--vscode-editor-background);
+}
+body.vscode-high-contrast .progress-track,
+body.vscode-high-contrast-light .progress-track {
+    border: 1px solid var(--vscode-contrastBorder, currentColor);
+}
+body.vscode-high-contrast .section-info-btn:focus-visible,
+body.vscode-high-contrast-light .section-info-btn:focus-visible,
+body.vscode-high-contrast .section-info-btn[aria-expanded="true"],
+body.vscode-high-contrast-light .section-info-btn[aria-expanded="true"] {
+    outline: 2px solid var(--vscode-focusBorder, var(--vscode-contrastBorder, currentColor));
+    outline-offset: 2px;
+    color: var(--ei-fg);
 }
 
 body.vscode-high-contrast .btn:disabled,
@@ -2797,11 +2849,20 @@ body.vscode-high-contrast-light .meta-pill.status-unknown {
     .insights-bento {
         grid-template-columns: 1fr;
     }
+    .insights-bento > *,
+    .detail-kv > * {
+        min-width: 0;
+    }
     .detail-kv {
         grid-template-columns: 1fr;
         gap: 4px;
     }
     .search-wrap {
+        min-width: 0;
+        max-width: 100%;
+        width: 100%;
+    }
+    .outline-search-wrap {
         min-width: 0;
         max-width: 100%;
         width: 100%;
@@ -2816,6 +2877,13 @@ body.vscode-high-contrast-light .meta-pill.status-unknown {
 }
 
 @media (max-width: 420px) {
+    .bar-row {
+        grid-template-columns: 18px minmax(0, 1fr) 44px 10px;
+        gap: 5px;
+    }
+    .bar-track {
+        display: none;
+    }
     .unified-bar {
         padding: 8px 10px;
         gap: 6px 8px;
@@ -2843,8 +2911,12 @@ body.vscode-high-contrast-light .meta-pill.status-unknown {
 }
 
 @media (forced-colors: active) {
-    .map-cell, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger, .run-dot {
+    .map-cell, .meta-pill, .banner, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger, .run-dot, .progress-track {
         border: 1px solid CanvasText;
+    }
+    .section-info-btn:focus-visible, .section-info-btn[aria-expanded="true"] {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
     }
     .btn:disabled, .chip:disabled, .page-btn:disabled {
         opacity: 1;

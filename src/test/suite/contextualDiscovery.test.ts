@@ -1,7 +1,21 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
+import { GherkinPowerToolsCommands } from '../../commands';
 import { ContextualFeatureDiscoveryService } from '../../contextualDiscovery';
 import { WorkspaceGraph } from '../../graph';
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+
+async function getRegisteredCommandsSet(): Promise<Set<string>> {
+    const ext = vscode.extensions.all.find(e => e.packageJSON?.name === 'vscode-gherkin-powertools');
+    if (ext && !ext.isActive) {
+        await ext.activate();
+    }
+    const commands = await vscode.commands.getCommands(true);
+    return new Set(commands);
+}
 
 suite('Contextual Feature Discovery Test Suite', () => {
     let mockContext: vscode.ExtensionContext;
@@ -10,11 +24,13 @@ suite('Contextual Feature Discovery Test Suite', () => {
     let service: ContextualFeatureDiscoveryService;
     let commandsExecuted: string[] = [];
     let informationMessagesShown: { message: string, items: string[] }[] = [];
+    let warningMessagesShown: string[] = [];
     let mockDiagnostics: vscode.Diagnostic[] = [];
 
     setup(() => {
         commandsExecuted = [];
         informationMessagesShown = [];
+        warningMessagesShown = [];
         mockDiagnostics = [];
 
         mockGlobalState = {
@@ -50,6 +66,12 @@ suite('Contextual Feature Discovery Test Suite', () => {
             return items[0];
         };
 
+        const originalShowWarningMessage = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (message: string) => {
+            warningMessagesShown.push(message);
+            return undefined;
+        };
+
         const originalExecuteCommand = vscode.commands.executeCommand;
         (vscode.commands as any).executeCommand = async (command: string, ..._rest: any[]) => {
             commandsExecuted.push(command);
@@ -61,6 +83,7 @@ suite('Contextual Feature Discovery Test Suite', () => {
         (service as any)._originals = {
             getDiagnostics: originalGetDiagnostics,
             showInformationMessage: originalShowInformationMessage,
+            showWarningMessage: originalShowWarningMessage,
             executeCommand: originalExecuteCommand
         };
     });
@@ -71,6 +94,7 @@ suite('Contextual Feature Discovery Test Suite', () => {
         if (originals) {
             (vscode.languages as any).getDiagnostics = originals.getDiagnostics;
             (vscode.window as any).showInformationMessage = originals.showInformationMessage;
+            (vscode.window as any).showWarningMessage = originals.showWarningMessage;
             (vscode.commands as any).executeCommand = originals.executeCommand;
         }
     });
@@ -127,23 +151,154 @@ suite('Contextual Feature Discovery Test Suite', () => {
         assert.strictEqual(commandsExecuted[0], 'gherkinPowerTools.createStepDefinition');
     });
 
-    test('Dashboard Rule triggers when there are 5 or more features', async () => {
-        // Mock 5 features
+    test('Dashboard Rule stays silent for 4 features and opens the registered Show Gherkin Health command once for 5 features (matching Alt+Shift+H)', async () => {
+        const registeredCommands = await getRegisteredCommandsSet();
+        const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+        const healthKeybinding = (pkg.contributes?.keybindings || []).find(
+            (kb: { key?: string }) => kb.key?.toLowerCase() === 'alt+shift+h'
+        );
+        assert.ok(healthKeybinding, 'Expected Alt+Shift+H keybinding in package.json');
+        assert.strictEqual(
+            healthKeybinding.command,
+            GherkinPowerToolsCommands.showGherkinHealth.id,
+            'Alt+Shift+H must target the shared Show Gherkin Health command ID'
+        );
+        assert.strictEqual(
+            registeredCommands.has('gherkinPowerTools.showDashboard'),
+            false,
+            'Obsolete gherkinPowerTools.showDashboard command must not be registered'
+        );
+
+        // Suppress unrelated Command Center recommendation so assertions isolate Dashboard behavior
+        mockGlobalState.state['discovery.commandCenterRule.dismissed'] = true;
+
+        // With 4 features, Dashboard recommendation must NOT trigger
         mockGraph.currentGeneration.getAllNodes = () => [
-            { type: 'Feature' } as any, { type: 'Feature' } as any, 
-            { type: 'Feature' } as any, { type: 'Feature' } as any, 
+            { type: 'Feature' } as any,
+            { type: 'Feature' } as any,
+            { type: 'Feature' } as any,
             { type: 'Feature' } as any
         ];
 
-        const mockEditor = { document: { languageId: 'feature' } } as vscode.TextEditor;
+        const mockEditor = {
+            document: { languageId: 'feature', uri: vscode.Uri.file('a.feature') }
+        } as vscode.TextEditor;
         (service as any).onDidChangeActiveTextEditor(mockEditor);
-
         await new Promise(resolve => setTimeout(resolve, 0));
 
-        assert.strictEqual(informationMessagesShown.length, 2); // Includes command center rule
-        const dashboardMsg = informationMessagesShown.find(m => m.message.includes('View metrics'));
-        assert.ok(dashboardMsg);
-        assert.ok(commandsExecuted.includes('gherkinPowerTools.showDashboard'));
+        assert.strictEqual(informationMessagesShown.length, 0, 'Dashboard recommendation must not fire with 4 features');
+        assert.strictEqual(commandsExecuted.length, 0);
+
+        // With 5 features, accepting "Try it (Open Dashboard)" executes the real registered Health command exactly once
+        mockGraph.currentGeneration.getAllNodes = () => [
+            { type: 'Feature' } as any,
+            { type: 'Feature' } as any,
+            { type: 'Feature' } as any,
+            { type: 'Feature' } as any,
+            { type: 'Feature' } as any
+        ];
+
+        (service as any).onDidChangeActiveTextEditor(mockEditor);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        assert.strictEqual(informationMessagesShown.length, 1);
+        assert.ok(informationMessagesShown[0].message.includes('View metrics'));
+        assert.strictEqual(informationMessagesShown[0].items[0], 'Try it (Open Dashboard)');
+        assert.strictEqual(commandsExecuted.length, 1, 'Accepting Dashboard tip must execute command exactly once');
+        const executedId = commandsExecuted[0];
+        assert.strictEqual(executedId, healthKeybinding.command, 'Dashboard recommendation must open the same command as Alt+Shift+H');
+        assert.ok(
+            registeredCommands.has(executedId),
+            `Recommended command "${executedId}" must exist in the live VS Code command registry`
+        );
+    });
+
+    test('Dashboard Rule does not execute command when cancelled or dismissed, and persists "Don\'t show again"', async () => {
+        mockGlobalState.state['discovery.commandCenterRule.dismissed'] = true;
+        mockGraph.currentGeneration.getAllNodes = () => Array.from({ length: 5 }, () => ({ type: 'Feature' } as any));
+        const mockEditor = {
+            document: { languageId: 'feature', uri: vscode.Uri.file('a.feature') }
+        } as vscode.TextEditor;
+
+        // 1. User cancels/closes notification (returns undefined)
+        (vscode.window as any).showInformationMessage = async (message: string, ...items: string[]) => {
+            informationMessagesShown.push({ message, items });
+            return undefined;
+        };
+        (service as any).onDidChangeActiveTextEditor(mockEditor);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        assert.strictEqual(informationMessagesShown.length, 1);
+        assert.strictEqual(commandsExecuted.length, 0, 'Cancelling the tip must not execute any command');
+        assert.strictEqual(mockGlobalState.state['discovery.dashboardRule.dismissed'], undefined);
+
+        // 2. Reset session state and click "Don't show again"
+        await service.reset();
+        mockGlobalState.state['discovery.commandCenterRule.dismissed'] = true;
+        informationMessagesShown = [];
+        (vscode.window as any).showInformationMessage = async (message: string, ...items: string[]) => {
+            informationMessagesShown.push({ message, items });
+            return "Don't show again";
+        };
+        (service as any).onDidChangeActiveTextEditor(mockEditor);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        assert.strictEqual(informationMessagesShown.length, 1);
+        assert.strictEqual(commandsExecuted.length, 0, 'Dismissing the tip must not execute any command');
+        assert.strictEqual(mockGlobalState.state['discovery.dashboardRule.dismissed'], true);
+
+        // Re-triggering after dismissal stays silent
+        informationMessagesShown = [];
+        (service as any).onDidChangeActiveTextEditor(mockEditor);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.strictEqual(informationMessagesShown.length, 0);
+    });
+
+    test('All contextual recommendation commands exist in the live VS Code command registry and execution failures are handled gracefully', async () => {
+        const registeredCommands = await getRegisteredCommandsSet();
+
+        // Trigger all 4 contextual rules and verify every dispatched command is registered in VS Code
+        mockGraph.currentGeneration.getAllNodes = () => Array.from({ length: 5 }, () => ({ type: 'Feature' } as any));
+        mockDiagnostics = [
+            { message: 'Trailing spaces not allowed' } as vscode.Diagnostic,
+            { message: 'Wrong indentation' } as vscode.Diagnostic,
+            { message: 'Multiple empty lines' } as vscode.Diagnostic,
+            { message: 'Undefined step: Given something' } as vscode.Diagnostic,
+            { message: 'Undefined step: When I act' } as vscode.Diagnostic
+        ];
+        const mockDoc = { languageId: 'feature', uri: vscode.Uri.file('a.feature') } as vscode.TextDocument;
+        const mockEditor = { document: mockDoc } as vscode.TextEditor;
+
+        (service as any).onDidSaveTextDocument(mockDoc);
+        (service as any).onDidChangeActiveTextEditor(mockEditor);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        assert.strictEqual(commandsExecuted.length, 4, 'Expected all 4 contextual recommendation rules to dispatch');
+        for (const cmdId of commandsExecuted) {
+            assert.ok(
+                registeredCommands.has(cmdId),
+                `Contextual discovery dispatched unregistered command "${cmdId}"`
+            );
+        }
+
+        // Verify rejected executeCommand promises are awaited and handled cleanly with a warning message
+        await service.reset();
+        mockGlobalState.state['discovery.commandCenterRule.dismissed'] = true;
+        warningMessagesShown = [];
+        (vscode.commands as any).executeCommand = async () => {
+            throw new Error('Simulated dashboard open failure');
+        };
+
+        await (service as any).showRecommendation(
+            'dashboardRule',
+            'Tip: open dashboard',
+            'Open Dashboard',
+            GherkinPowerToolsCommands.showGherkinHealth.id
+        );
+
+        assert.strictEqual(warningMessagesShown.length, 1, 'Failed command execution must surface a warning without unhandled rejection');
+        assert.ok(warningMessagesShown[0].includes('Open Dashboard'));
+        assert.ok(warningMessagesShown[0].includes('Simulated dashboard open failure'));
     });
 
     test('Command Center Rule triggers on active editor change', async () => {

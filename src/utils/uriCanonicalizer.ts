@@ -27,7 +27,9 @@ export interface ParsedResourceUri {
 }
 
 const MAX_VOLUME_CACHE_ENTRIES = 128;
+const MAX_PATH_CACHE_ENTRIES = 1024;
 const volumeCaseSensitivityCache = new Map<string, boolean>();
+const pathCaseSensitivityCache = new Map<string, boolean>();
 const URI_SCHEME_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/;
 const WINDOWS_DRIVE_FS_PATTERN = /^([A-Za-z]):([\\/].*)?$/;
 const WINDOWS_UNC_FS_PATTERN = /^\\\\([^\\]+)\\(.*)$/;
@@ -38,6 +40,7 @@ const WINDOWS_UNC_FS_PATTERN = /^\\\\([^\\]+)\\(.*)$/;
  */
 export function clearCaseSensitivityCache(): void {
     volumeCaseSensitivityCache.clear();
+    pathCaseSensitivityCache.clear();
 }
 
 function swapFirstAsciiLetterCase(name: string): string | undefined {
@@ -67,7 +70,24 @@ export function probeFilesystemCaseSensitivity(targetFsPath: string): boolean | 
         return undefined;
     }
 
-    let current = path.resolve(trimmed);
+    const resolvedInitial = path.resolve(trimmed);
+    const directCached = pathCaseSensitivityCache.get(resolvedInitial);
+    if (directCached !== undefined) {
+        return directCached;
+    }
+    const parentCached = pathCaseSensitivityCache.get(path.dirname(resolvedInitial));
+    if (parentCached !== undefined) {
+        return parentCached;
+    }
+
+    const recordPathCache = (p: string, value: boolean): void => {
+        if (pathCaseSensitivityCache.size >= MAX_PATH_CACHE_ENTRIES) {
+            pathCaseSensitivityCache.clear();
+        }
+        pathCaseSensitivityCache.set(p, value);
+    };
+
+    let current = resolvedInitial;
     const visitedAncestors: string[] = [];
     for (let depth = 0; depth < 32; depth++) {
         try {
@@ -75,6 +95,8 @@ export function probeFilesystemCaseSensitivity(targetFsPath: string): boolean | 
             const devKey = `dev:${stat.dev}`;
             const cached = volumeCaseSensitivityCache.get(devKey);
             if (cached !== undefined) {
+                recordPathCache(current, cached);
+                recordPathCache(resolvedInitial, cached);
                 return cached;
             }
 
@@ -125,6 +147,8 @@ export function probeFilesystemCaseSensitivity(targetFsPath: string): boolean | 
                     volumeCaseSensitivityCache.clear();
                 }
                 volumeCaseSensitivityCache.set(devKey, detected);
+                recordPathCache(current, detected);
+                recordPathCache(resolvedInitial, detected);
                 return detected;
             }
             return undefined;

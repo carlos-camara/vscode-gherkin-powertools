@@ -54,14 +54,20 @@ async function findPythonFilesAsync(dir: string, ignoreGlobs: string[], maxFiles
     return results;
 }
 
+function isPytestBddFileContent(content: string): boolean {
+    return /\b(?:from\s+pytest_bdd\b|import\s+pytest_bdd\b)/.test(content);
+}
+
 export class BehaveDetector {
     public static async detectBehaveUsage(folderUri: vscode.Uri): Promise<{
         isBehaveProject: boolean;
+        isPytestBddProject?: boolean;
         hasManifest: boolean;
         hasEnvironmentPy: boolean;
         discoveredPyPaths?: string[];
     }> {
         let isBehaveProject = false;
+        let isPytestBddProject = false;
         let hasManifest = false;
         let hasEnvironmentPy = false;
         let discoveredPyPaths: string[] | undefined;
@@ -73,7 +79,13 @@ export class BehaveDetector {
             for (const name of manifestNames) {
                 const filePath = path.join(folderUri.fsPath, name);
                 const readRes = await readTextFileAsync(filePath);
-                if (readRes.ok && /\bbehave\b/i.test(readRes.value)) {
+                if (!readRes.ok) {
+                    continue;
+                }
+                if (/\bpytest[-_]bdd\b/i.test(readRes.value)) {
+                    isPytestBddProject = true;
+                }
+                if (/\bbehave\b/i.test(readRes.value)) {
                     hasManifest = true;
                     isBehaveProject = true;
                     break;
@@ -133,14 +145,21 @@ export class BehaveDetector {
 
             for (const pyPath of pyFilePaths) {
                 const readRes = await readTextFileAsync(pyPath);
-                if (readRes.ok && /@(?:given|when|then|step)\b/i.test(readRes.value)) {
+                if (!readRes.ok) {
+                    continue;
+                }
+                if (isPytestBddFileContent(readRes.value)) {
+                    isPytestBddProject = true;
+                    continue;
+                }
+                if (/@(?:given|when|then|step)\b/i.test(readRes.value)) {
                     isBehaveProject = true;
                     break;
                 }
             }
         }
 
-        return { isBehaveProject, hasManifest, hasEnvironmentPy, discoveredPyPaths };
+        return { isBehaveProject, isPytestBddProject, hasManifest, hasEnvironmentPy, discoveredPyPaths };
     }
 
     public static async checkStepGlobsCoverage(
@@ -183,6 +202,9 @@ export class BehaveDetector {
             }
             try {
                 const content = readRes.value;
+                if (isPytestBddFileContent(content)) {
+                    continue;
+                }
                 const pyUri = vscode.Uri.file(pyPath);
                 if (/@(?:given|when|then|step)\b/i.test(content) || path.basename(pyPath) === 'environment.py') {
                     const relativePath = path.relative(folderUri.fsPath, pyPath).replace(/\\/g, '/');
@@ -389,6 +411,9 @@ export async function showOnboardingNotificationIfNeeded(
         }
 
         const config = configService.getConfiguration(folder.uri);
+        if ((config as { framework?: string }).framework === 'pytest-bdd') {
+            continue;
+        }
         const analysis = await engine.analyzeWorkspaceFolder(
             folder.uri,
             config.behave.stepGlobs,
@@ -493,7 +518,7 @@ export class FirstRunExperience {
 
         for (const folder of workspaceFolders) {
             const detection = await BehaveDetector.detectBehaveUsage(folder.uri);
-            if (detection.isBehaveProject) {
+            if (detection.isBehaveProject || detection.isPytestBddProject) {
                 let featureCount = 0;
                 try {
                     const allFeatureFiles = await featureDiscoveryService.getFeatureFiles();
@@ -504,16 +529,20 @@ export class FirstRunExperience {
                 }
 
                 const featureText = featureCount >= 100 ? '100+ features' : `${featureCount} feature(s)`;
+                const frameworkLabel = detection.isBehaveProject ? 'Python Behave' : 'Python pytest-bdd';
+                const walkthroughId = detection.isBehaveProject
+                    ? 'carloscamara.vscode-gherkin-powertools#gherkinPowerTools.walkthrough.behave'
+                    : 'carloscamara.vscode-gherkin-powertools#gherkinPowerTools.walkthrough.executionInspector';
 
                 const choice = await vscode.window.showInformationMessage(
-                    `🚀 Welcome to Gherkin PowerTools! Detected a Python Behave project with ${featureText}. Let's get started.`,
+                    `🚀 Welcome to Gherkin PowerTools! Detected a ${frameworkLabel} project with ${featureText}. Let's get started.`,
                     'Start Walkthrough',
                     'Show Project Health',
                     'Dismiss'
                 );
 
                 if (choice === 'Start Walkthrough') {
-                    vscode.commands.executeCommand('workbench.action.openWalkthrough', 'carloscamara.vscode-gherkin-powertools#gherkinPowerTools.walkthrough.behave');
+                    vscode.commands.executeCommand('workbench.action.openWalkthrough', walkthroughId);
                 } else if (choice === 'Show Project Health') {
                     vscode.commands.executeCommand('gherkinPowerTools.showGherkinHealth');
                 }

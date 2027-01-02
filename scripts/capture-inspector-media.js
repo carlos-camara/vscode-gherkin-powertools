@@ -115,9 +115,174 @@ function loadCandidateModules() {
     return {
         ...require(path.join(OUT_ROOT, 'executionInspector', 'store.js')),
         ...require(path.join(OUT_ROOT, 'executionInspector', 'behaveAdapter.js')),
+        ...require(path.join(OUT_ROOT, 'executionInspector', 'pytestOutcomes.js')),
         ...require(path.join(OUT_ROOT, 'executionInspector', 'webview', 'viewModels.js')),
         ...require(path.join(OUT_ROOT, 'executionInspector', 'webview', 'htmlTemplate.js')),
         ...require(path.join(OUT_ROOT, 'statistics.js'))
+    };
+}
+
+/**
+ * Builds a synthetic non-sensitive ExecutionResultStore representing a realistic
+ * Python pytest-bdd 9.0.1 project at `/workspace/checkout-pytest-bdd`, showcasing
+ * Scenario Outline rows, xfail annotations, and setup fixture failure origins.
+ */
+function buildSyntheticPytestBddShowcaseStore(mods = loadCandidateModules()) {
+    const { ExecutionResultStore, PYTEST_BDD_CAPABILITIES } = mods;
+    const store = new ExecutionResultStore();
+    const wsId = 'file:///workspace/checkout-pytest-bdd';
+    const wsName = 'checkout-pytest-bdd';
+    const runId = 'run-pytest-bdd-001';
+    const featUri = `${wsId}/features/checkout.feature`;
+    const authFeatUri = `${wsId}/features/auth_session.feature`;
+
+    store.applyEvent({
+        type: 'run_started',
+        runId,
+        timestamp: 1735100000000,
+        framework: 'pytest-bdd',
+        frameworkVersion: '9.0.1',
+        mode: 'run',
+        name: 'pytest-bdd Checkout & Auth Suite',
+        workspaceId: wsId,
+        workspaceName: wsName,
+        totalSelected: 5,
+        capabilities: PYTEST_BDD_CAPABILITIES
+    });
+
+    const cases = [
+        {
+            id: 'tests/test_checkout.py::test_apply_promotional_discount[100-90]',
+            featureName: 'Checkout',
+            featureUri: featUri,
+            scenarioName: 'Apply promotional discount',
+            line: 10,
+            isOutlineExample: true,
+            exampleId: 'ex:0:0',
+            exampleGroup: 'Examples',
+            exampleGroupIndex: 0,
+            exampleGroupLine: 8,
+            exampleRowIndex: 0,
+            exampleLabel: '100 / 90',
+            exampleColumns: ['total', 'expected'],
+            exampleValues: ['100', '90'],
+            status: 'passed',
+            ms: 28,
+            tags: ['@checkout', '@smoke']
+        },
+        {
+            id: 'tests/test_checkout.py::test_apply_promotional_discount[50-45]',
+            featureName: 'Checkout',
+            featureUri: featUri,
+            scenarioName: 'Apply promotional discount',
+            line: 11,
+            isOutlineExample: true,
+            exampleId: 'ex:0:1',
+            exampleGroup: 'Examples',
+            exampleGroupIndex: 0,
+            exampleGroupLine: 8,
+            exampleRowIndex: 1,
+            exampleLabel: '50 / 45',
+            exampleColumns: ['total', 'expected'],
+            exampleValues: ['50', '45'],
+            status: 'passed',
+            ms: 22,
+            tags: ['@checkout', '@smoke']
+        },
+        {
+            id: 'tests/test_checkout.py::test_free_shipping_threshold',
+            featureName: 'Checkout',
+            featureUri: featUri,
+            scenarioName: 'Apply free shipping over threshold',
+            line: 14,
+            isOutlineExample: false,
+            status: 'passed',
+            ms: 35,
+            tags: ['@checkout']
+        },
+        {
+            id: 'tests/test_auth.py::test_legacy_token_xfail',
+            featureName: 'Auth Session',
+            featureUri: authFeatUri,
+            scenarioName: 'Reject legacy token format',
+            line: 6,
+            isOutlineExample: false,
+            status: 'skipped',
+            pytestOutcome: 'xfail',
+            skipReason: 'Expected failure until v2 token rotation completes',
+            ms: 14,
+            tags: ['@auth', '@xfail']
+        },
+        {
+            id: 'tests/test_auth.py::test_redis_fixture_setup_error',
+            featureName: 'Auth Session',
+            featureUri: authFeatUri,
+            scenarioName: 'Refresh active user session',
+            line: 12,
+            isOutlineExample: false,
+            status: 'errored',
+            failureOrigin: 'setup',
+            error: {
+                message: 'Fixture setup error in tests/conftest.py:18: session store fixture failed to connect',
+                type: 'RuntimeError',
+                stackTrace: 'tests/conftest.py:18: in session_store\n    raise RuntimeError("session store fixture failed to connect")\nE   RuntimeError: session store fixture failed to connect'
+            },
+            ms: 42,
+            tags: ['@auth']
+        }
+    ];
+
+    let ts = 1735100000100;
+    for (const c of cases) {
+        store.applyEvent({
+            type: 'scenario_started',
+            runId,
+            scenarioId: c.id,
+            timestamp: ts,
+            featureName: c.featureName,
+            featureUri: c.featureUri,
+            scenarioName: c.scenarioName,
+            line: c.line,
+            tags: c.tags,
+            isOutlineExample: c.isOutlineExample,
+            exampleId: c.exampleId,
+            exampleGroup: c.exampleGroup,
+            exampleGroupIndex: c.exampleGroupIndex,
+            exampleGroupLine: c.exampleGroupLine,
+            exampleRowIndex: c.exampleRowIndex,
+            exampleLabel: c.exampleLabel,
+            exampleColumns: c.exampleColumns,
+            exampleValues: c.exampleValues
+        });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId,
+            scenarioId: c.id,
+            endTime: ts + c.ms,
+            durationMs: c.ms,
+            status: c.status,
+            pytestOutcome: c.pytestOutcome,
+            failureOrigin: c.failureOrigin,
+            skipReason: c.skipReason,
+            error: c.error
+        });
+        ts += c.ms + 15;
+    }
+
+    store.applyEvent({
+        type: 'run_finished',
+        runId,
+        timestamp: ts + 20,
+        status: 'errored',
+        exitCode: 1
+    });
+    store.selectRun(runId);
+    store.selectTab('overview');
+    return {
+        store,
+        runId,
+        outlineScenarioId: cases[0].id,
+        failureScenarioId: cases[4].id
     };
 }
 
@@ -1266,7 +1431,8 @@ function buildSyntheticDashboardShowcaseHtml(options) {
     const chartJsPath = path.join(REPO_ROOT, 'assets', 'vendor', 'chart.umd.min.js');
     const chartJsSource = fs.readFileSync(chartJsPath, 'utf8');
 
-    let html = getDashboardHtml(metrics, recommendations, '1.8.9', snapshots, 1, {
+    const pkgVersion = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version || '1.9.0';
+    let html = getDashboardHtml(metrics, recommendations, pkgVersion, snapshots, 1, {
         nonce,
         cspSource: 'self',
         workspaceSignature: 'ws-checkout-demo'
@@ -1442,6 +1608,30 @@ function main() {
         console.log(`Generated execution-inspector-demo.gif (${gifWidth}x${gifHeight}, ${(fs.statSync(demoGifPath).size / 1024).toFixed(1)} KB)`);
 
         captureDashboardGif(chromePath, mods, tempDir, assetsDir);
+
+        // Capture authentic pytest-bdd Overview screenshots (Light & Dark themes) from compiled candidate
+        const pytestBundle = buildSyntheticPytestBddShowcaseStore(mods);
+        try {
+            for (const theme of ['light', 'dark']) {
+                const outFile = `execution-inspector-pytest-bdd-${theme}.png`;
+                const { html } = buildCandidateShowcaseHtml({
+                    mods,
+                    store: pytestBundle.store,
+                    tab: 'overview',
+                    theme,
+                    selectedScenarioId: pytestBundle.outlineScenarioId
+                });
+                const htmlPath = path.join(tempDir, `pytest-bdd-${theme}.html`);
+                const rawPng = path.join(tempDir, `pytest-bdd-${theme}-raw.png`);
+                const finalPng = path.join(assetsDir, outFile);
+                fs.writeFileSync(htmlPath, html, 'utf8');
+                capturePngWithChromium(chromePath, htmlPath, rawPng, 1200, 820);
+                optimizePngLossless(rawPng, finalPng);
+                console.log(`Captured ${outFile} (1200x820, ${(fs.statSync(finalPng).size / 1024).toFixed(1)} KB)`);
+            }
+        } finally {
+            pytestBundle.store.dispose();
+        }
     } finally {
         store.dispose();
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -1455,6 +1645,7 @@ if (require.main === module) {
 module.exports = {
     loadCandidateModules,
     buildSyntheticShowcaseStore,
+    buildSyntheticPytestBddShowcaseStore,
     buildCandidateShowcaseHtml,
     buildSyntheticDashboardShowcaseHtml,
     findPlaywrightBinary,

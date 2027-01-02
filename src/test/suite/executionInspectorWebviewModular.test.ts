@@ -78,7 +78,8 @@ suite('Execution Inspector Modular Webview Test Suite', () => {
             const csp = buildInspectorCsp('nonceXYZ123', 'vscode-webview://origin');
             assert.ok(csp.includes("default-src 'none'"));
             assert.ok(csp.includes("script-src 'nonce-nonceXYZ123'"));
-            assert.ok(csp.includes('img-src vscode-webview://origin data:'));
+            assert.ok(csp.includes('img-src vscode-webview://origin;'));
+            assert.ok(!csp.includes('img-src vscode-webview://origin data:'));
             assert.ok(!csp.includes('unsafe-eval'));
             assert.ok(!csp.includes('https://'));
 

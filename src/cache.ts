@@ -8,7 +8,8 @@ import { parsePythonDecorators } from './tokenizer';
 import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { createWorkspaceScopePredicate } from './utils/workspaceScope';
+import { createWorkspaceScopePredicate, resolveWorkspaceRootForUri } from './utils/workspaceScope';
+import { mergeUniqueTags } from './scenarioExpansion';
 import { generateStepDefId } from './utils/stepIdentity';
 import {
     compileSafeRegex,
@@ -129,12 +130,14 @@ export class SymbolCache {
     private cache: Map<string, StepDefinition[]> = new Map();
     // Registered custom Behave types (`register_type(...)`) indexed by canonical file URI
     private customTypesByFile: Map<string, CustomTypeDefinition[]> = new Map();
+    private customTypesByScope: Map<string, Map<string, CustomTypeDefinition>> = new Map();
     private customTypes: Map<string, CustomTypeDefinition> = new Map();
     private customTypesSignature = '';
     // Global indexes for O(1)/fast lookups
     private prefixBuckets: Map<string, StepDefinition[]> = new Map();
     private semanticBuckets: Record<'given'|'when'|'then'|'step', StepDefinition[]> = { given: [], when: [], then: [], step: [] };
     private wildcardBucket: StepDefinition[] = [];
+    private unsupportedDefinitions: StepDefinition[] = [];
     public state: CacheState = 'uninitialized';
     private initPromise: Promise<void> | null = null;
     private eventBus?: WorkspaceEventBus;
@@ -144,23 +147,62 @@ export class SymbolCache {
     private clearGeneration = 0;
     private fileGenerations: Map<string, number> = new Map();
 
-    public getCustomTypes(): ReadonlyMap<string, CustomTypeDefinition> {
+    private getCustomTypeScopeKey(uri: vscode.Uri | string): string {
+        if ((vscode.workspace.workspaceFolders?.length ?? 0) <= 1) {
+            return '__default__';
+        }
+        const parsed = typeof uri === 'string' ? vscode.Uri.parse(uri) : uri;
+        const root = resolveWorkspaceRootForUri(parsed);
+        return root ? this.getCanonicalUri(root) : '__standalone__';
+    }
+
+    public getCustomTypes(scopeUri?: vscode.Uri): ReadonlyMap<string, CustomTypeDefinition> {
+        if (scopeUri && (vscode.workspace.workspaceFolders?.length ?? 0) > 1) {
+            const scopeKey = this.getCustomTypeScopeKey(scopeUri);
+            return this.customTypesByScope.get(scopeKey) ?? new Map<string, CustomTypeDefinition>();
+        }
         return this.customTypes;
+    }
+
+    /**
+     * Re-buckets cached `register_type()` custom types whenever workspace folders
+     * are added or removed (for example transitioning from single-root to multi-root).
+     */
+    public refreshWorkspaceScopes(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.rebuildCustomTypes();
     }
 
     private rebuildCustomTypes(): boolean {
         const merged = new Map<string, CustomTypeDefinition>();
+        const byScope = new Map<string, Map<string, CustomTypeDefinition>>();
         const sortedUris = Array.from(this.customTypesByFile.keys()).sort();
         for (const uriKey of sortedUris) {
+            const scopeKey = this.getCustomTypeScopeKey(uriKey);
+            let scopeMap = byScope.get(scopeKey);
+            if (!scopeMap) {
+                scopeMap = new Map<string, CustomTypeDefinition>();
+                byScope.set(scopeKey, scopeMap);
+            }
             const entries = this.customTypesByFile.get(uriKey) || [];
             for (const entry of entries) {
+                scopeMap.set(entry.name, entry);
                 merged.set(entry.name, entry);
             }
         }
-        const sig = Array.from(merged.entries())
+        const sig = Array.from(byScope.entries())
             .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-            .map(([name, def]) => `${name}:${def.pattern ?? ''}:${def.unsafe ? '1' : '0'}:${def.opaque ? '1' : '0'}:${def.error ?? ''}`)
+            .map(([scopeKey, scopeMap]) =>
+                `${scopeKey}=` +
+                Array.from(scopeMap.entries())
+                    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                    .map(([name, def]) => `${name}:${def.pattern ?? ''}:${def.unsafe ? '1' : '0'}:${def.opaque ? '1' : '0'}:${def.error ?? ''}`)
+                    .join(',')
+            )
             .join('|');
+        this.customTypesByScope = byScope;
         this.customTypes = merged;
         const changed = sig !== this.customTypesSignature;
         this.customTypesSignature = sig;
@@ -192,7 +234,7 @@ export class SymbolCache {
 
         const effectivePattern = unescapePythonStringLiteral(def.rawPattern, def.isRawString ?? true);
         const compiledDetails = compileBehavePatternDetails(effectivePattern, def.matcherType, {
-            customTypes: this.customTypes,
+            customTypes: this.getCustomTypes(def.uri),
             customMatcherName: def.customMatcherName,
             reFlags: def.reFlags
         });
@@ -307,7 +349,7 @@ export class SymbolCache {
                     for (const uriString of this.cache.keys()) {
                         const uri = vscode.Uri.parse(uriString);
                         const folder = vscode.workspace.getWorkspaceFolder(uri);
-                        if (folder && folder.uri.toString() === e.folder.uri.toString()) {
+                        if (folder && ResourceIdentity.areEqual(folder.uri, e.folder.uri)) {
                             urisToRemove.push(uri);
                         }
                     }
@@ -318,7 +360,7 @@ export class SymbolCache {
                     discoveryService.getStepFiles().then(files => {
                         const folderFiles = files.filter(f => {
                             const folder = vscode.workspace.getWorkspaceFolder(f);
-                            return folder && folder.uri.toString() === e.folder!.uri.toString();
+                            return Boolean(folder && ResourceIdentity.areEqual(folder.uri, e.folder!.uri));
                         });
                         Promise.all(folderFiles.map(f => this.updateFile(f))).catch(() => {
                             // ignore errors
@@ -343,11 +385,13 @@ export class SymbolCache {
         this.fileGenerations.clear();
         this.cache.clear();
         this.customTypesByFile.clear();
+        this.customTypesByScope.clear();
         this.customTypes.clear();
         this.customTypesSignature = '';
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
         this.wildcardBucket = [];
+        this.unsupportedDefinitions = [];
         this.state = 'uninitialized';
         this.initPromise = null;
     }
@@ -773,9 +817,13 @@ export class SymbolCache {
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
         this.wildcardBucket = [];
+        this.unsupportedDefinitions = [];
 
         for (const [_, definitions] of this.cache) {
             for (const def of definitions) {
+                if (!def.evaluable) {
+                    this.unsupportedDefinitions.push(def);
+                }
                 // Add to semantic buckets
                 if (def.type === 'given' || def.type === 'when' || def.type === 'then' || def.type === 'step') {
                     this.semanticBuckets[def.type].push(def);
@@ -802,6 +850,29 @@ export class SymbolCache {
         scopeUri?: vscode.Uri
     ): Promise<StepDefinition[]> {
         await this.ensureInitialized();
+        return this.matchStepDefinitionsSync(stepText, semanticType, scopeUri);
+    }
+
+    /**
+     * Synchronous best-effort step lookup used by latency-sensitive Code Actions.
+     * Returns an empty list if the cache has not finished initial indexing yet.
+     */
+    public getStepDefinitionsIfReady(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): StepDefinition[] {
+        if (this.state !== 'ready') {
+            return [];
+        }
+        return this.matchStepDefinitionsSync(stepText, semanticType, scopeUri);
+    }
+
+    private matchStepDefinitionsSync(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): StepDefinition[] {
         const matches: StepDefinition[] = [];
 
         let candidates: StepDefinition[] = [];
@@ -816,6 +887,9 @@ export class SymbolCache {
             }
         }
         candidates = candidates.concat(this.wildcardBucket);
+        if (candidates.length === 0) {
+            return matches;
+        }
 
         const isAllowed = createWorkspaceScopePredicate(scopeUri);
         for (const def of candidates) {
@@ -840,6 +914,9 @@ export class SymbolCache {
                         message: 'Pattern matching exceeded the safe runtime budget and was disabled to keep the Extension Host responsive.'
                     };
                     def.compilationError = `Unsafe regular expression rejected (runtime_timeout): ${def.regexSafetyIssue.message}`;
+                    if (!this.unsupportedDefinitions.includes(def)) {
+                        this.unsupportedDefinitions.push(def);
+                    }
                     logger.warn(`Disabled slow regex step definition in ${def.uri.fsPath}:${def.decoratorRange.start.line + 1} after runtime timeout: ${def.rawPattern}`);
                     continue;
                 }
@@ -961,6 +1038,26 @@ export class SymbolCache {
         semanticType?: 'given' | 'when' | 'then' | 'step',
         scopeUri?: vscode.Uri
     ): Promise<StepDefinition[]> {
+        if (this.state === 'ready') {
+            if (this.unsupportedDefinitions.length === 0) {
+                return [];
+            }
+            const isAllowed = createWorkspaceScopePredicate(scopeUri);
+            const matches: StepDefinition[] = [];
+            for (const def of this.unsupportedDefinitions) {
+                if (def.evaluable) {
+                    continue;
+                }
+                if (isAllowed && !isAllowed(def.uri)) {
+                    continue;
+                }
+                if (semanticType && semanticType !== 'step' && def.type !== 'step' && def.type !== semanticType) {
+                    continue;
+                }
+                matches.push(def);
+            }
+            return matches.sort(compareStepDefinitions);
+        }
         const all = await this.getAllStepDefinitions(semanticType, scopeUri);
         return all.filter(def => !def.evaluable).sort(compareStepDefinitions);
     }
@@ -1036,7 +1133,7 @@ export class FeatureCache {
                     for (const uriString of this.fileTagCounts.keys()) {
                         const uri = vscode.Uri.parse(uriString);
                         const folder = vscode.workspace.getWorkspaceFolder(uri);
-                        if (folder && folder.uri.toString() === e.folder.uri.toString()) {
+                        if (folder && ResourceIdentity.areEqual(folder.uri, e.folder.uri)) {
                             urisToRemove.push(uri);
                         }
                     }
@@ -1047,16 +1144,14 @@ export class FeatureCache {
                     featureDiscoveryService.getFeatureFiles().then(files => {
                         const folderFiles = files.filter(f => {
                             const folder = vscode.workspace.getWorkspaceFolder(f);
-                            return folder && folder.uri.toString() === e.folder!.uri.toString();
+                            return Boolean(folder && ResourceIdentity.areEqual(folder.uri, e.folder!.uri));
                         });
                         Promise.all(folderFiles.map(f => this.updateFile(f))).catch(() => {
                             // ignore errors
                         });
                     });
                 } else {
-                    this.fileTagCounts.clear();
-                    this.globalTagCount.clear();
-                    this.state = 'uninitialized';
+                    this.clear();
                     this.ensureInitialized();
                 }
             }
@@ -1208,16 +1303,16 @@ export class FeatureCache {
                 return tags.map(t => t.name);
             };
 
-            const traverse = (node: Scenario, inheritedTags: string[]) => {
+            const traverse = (node: Scenario, inheritedTags: readonly string[]) => {
                 const currentTags = processTags(node.tags);
-                const allTags = [...new Set([...inheritedTags, ...currentTags])];
+                const allTags = mergeUniqueTags(inheritedTags, currentTags);
 
                 // Check if the scenario has examples (Scenario Outline)
                 if (node.examples && node.examples.length > 0) {
                     // Scenario Outline
                     for (const example of node.examples) {
                         const exampleTags = processTags(example.tags);
-                        const combinedTags = [...new Set([...allTags, ...exampleTags])];
+                        const combinedTags = mergeUniqueTags(allTags, exampleTags);
                         const rowCount = example.tableBody ? example.tableBody.length : 0;
                         if (rowCount > 0) {
                             for (const tag of combinedTags) { addTagCount(tag, rowCount); }
@@ -1238,7 +1333,7 @@ export class FeatureCache {
                     for (const child of docAST.feature.children) {
                         if (child.rule) {
                             const ruleTags = processTags(child.rule.tags);
-                            const combinedRuleTags = [...new Set([...featureTags, ...ruleTags])];
+                            const combinedRuleTags = mergeUniqueTags(featureTags, ruleTags);
                             if (child.rule.children) {
                                 for (const rChild of child.rule.children) {
                                     if (rChild.scenario) traverse(rChild.scenario, combinedRuleTags);
@@ -1534,9 +1629,13 @@ export class FeatureCache {
         return this.fileTagCounts.get(this.getCanonicalUri(uri));
     }
 
-    public async hasStaleOrPartialFilesForTag(tag: string): Promise<boolean> {
+    public async hasStaleOrPartialFilesForTag(tag: string, scopeUri?: vscode.Uri): Promise<boolean> {
         await this.ensureInitialized();
-        for (const state of this.fileTagCounts.values()) {
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        for (const [uriStr, state] of this.fileTagCounts.entries()) {
+            if (isAllowed && !isAllowed(vscode.Uri.parse(uriStr))) {
+                continue;
+            }
             if ((state.status === 'stale' || state.status === 'partial') && state.counts.has(tag)) {
                 return true;
             }

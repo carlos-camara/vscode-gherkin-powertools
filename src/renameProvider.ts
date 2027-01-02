@@ -12,6 +12,7 @@ import { astRepository } from './ast';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { dialectService } from './dialect';
 import { isPythonResourceUri } from './utils/sourceNavigation';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 function findAstStepAtOneBasedLine(gherkinDocument: any, oneBasedLine: number): Step | undefined {
     const feature = gherkinDocument?.feature;
@@ -50,10 +51,16 @@ function findAstStepAtOneBasedLine(gherkinDocument: any, oneBasedLine: number): 
 export class GherkinRenameProvider implements vscode.RenameProvider {
     private refactoringService: StepRefactoringService;
     private graph: WorkspaceGraph;
+    private readonly pytestBddEditor?: PytestBddEditorIntelligenceService;
 
-    constructor(refactoringService: StepRefactoringService, graph: WorkspaceGraph) {
+    constructor(
+        refactoringService: StepRefactoringService,
+        graph: WorkspaceGraph,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
+    ) {
         this.refactoringService = refactoringService;
         this.graph = graph;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async prepareRename(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken): Promise<vscode.Range | { range: vscode.Range; placeholder: string } | undefined> {
@@ -69,6 +76,22 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
         if (!vscode.workspace.isTrusted) {
             throw new Error('Renaming steps modifies Python code and requires Workspace Trust.');
         }
+
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (isStale()) {
+                return undefined;
+            }
+            if (routing.decision === 'ambiguous') {
+                throw new Error(
+                    `Cannot safely rename steps while BDD framework ownership is ambiguous (${routing.candidateFrameworkIds.join(' vs ')}). ${routing.remediation}`
+                );
+            }
+            if (routing.decision === 'pytest-bdd') {
+                return this.pytestBddEditor.prepareRename(document, position, routing.snapshot, token);
+            }
+        }
+
         await this.graph.initialize(token);
         if (isStale()) {
             return undefined;
@@ -181,7 +204,32 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
     }
 
     public async provideRenameEdits(document: vscode.TextDocument, position: vscode.Position, newName: string, token: vscode.CancellationToken): Promise<vscode.WorkspaceEdit | undefined> {
-        if (token?.isCancellationRequested || !vscode.workspace.isTrusted) {
+        if (token?.isCancellationRequested || !vscode.workspace.isTrusted || document.isClosed) {
+            return undefined;
+        }
+        const initialVersion = document.version;
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested || document.isClosed || document.version !== initialVersion) {
+                return undefined;
+            }
+            if (routing.decision === 'ambiguous') {
+                vscode.window.showWarningMessage(
+                    `Cannot safely rename steps while BDD framework ownership is ambiguous (${routing.candidateFrameworkIds.join(' vs ')}). ${routing.remediation}`
+                );
+                return undefined;
+            }
+            if (routing.decision === 'pytest-bdd') {
+                return this.pytestBddEditor.provideRenameEdits(
+                    document,
+                    position,
+                    newName,
+                    routing.snapshot,
+                    token
+                );
+            }
+        }
+        if (token?.isCancellationRequested || document.isClosed || document.version !== initialVersion) {
             return undefined;
         }
         return this.refactoringService.renameStep(document, position, newName, token);

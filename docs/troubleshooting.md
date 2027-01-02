@@ -81,7 +81,7 @@ Virtual environments (`.venv`, `env`, `node_modules`, etc.) are automatically ex
 ## Rule Configuration (like `maxSteps`) is ignored
 **Symptom:** You configured a rule like `oversized-scenario` to use a custom threshold (e.g. `maxSteps: 20`), but the engine still uses the default threshold.
 **Likely Causes:** A `.gherkin-powertoolsrc.json` file at the workspace root is overriding your VS Code settings, or the threshold value is invalid (thresholds such as `maxSteps` and `maxTags` must be positive integers `>= 1`).
-**Resolution:** Define rule thresholds directly in `gherkinPowerTools.rules` (VS Code settings) or `rules` inside `.gherkin-powertoolsrc.json`—both work identically across the Editor, Health Dashboard, and CLI (legacy nested `params` objects are also accepted):
+**Resolution:** Define rule thresholds directly in `gherkinPowerTools.rules` (VS Code settings) or `rules` inside `.gherkin-powertoolsrc.json`. Both work identically across the Editor, Health Dashboard, and CLI (legacy nested `params` objects are also accepted):
 ```json
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
@@ -273,6 +273,22 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 **Symptom:** Formatting, diagnostics, and step generation suddenly stop working, and the VS Code Output Channel (`Gherkin PowerTools`) displays `[Parser] Exhausted all retries for loading Cucumber modules. Parsing will fail.`.
 **Likely Causes:** Extremely slow Extension Host initialization or temporary filesystem locks preventing the loading of `@cucumber/gherkin` and `@cucumber/messages` modules.
 **Resolution:** The parser attempts to heal itself by retrying up to 3 times. If all retries are exhausted, you can manually force a reload of the VS Code window (`Developer: Reload Window`). This is exceedingly rare in production builds (VSIX) but can happen during local development.
+
+## `pytest-bdd` readiness, collection, or serial execution errors
+
+**Symptom:** A `pytest-bdd` workspace shows `missing_pytest`, `missing_pytest_bdd`, `incompatible_pair`, `static_uncollected`, `unbound`, `collection_error`, or rejects execution because of parallel/retry flags.
+**Likely Causes:**
+1. `pytest` or `pytest-bdd` is missing from the selected Python interpreter (note that plain `pytest` without `pytest-bdd` is not treated as a supported BDD runtime, and Gherkin PowerTools never auto-installs Python packages).
+2. Installed versions are mismatched (for example `pytest 9.x` paired with `pytest-bdd 8.1.0`) or a conflicting plugin (`pytest-gherkin`, `pytest-bdd-ng`) is installed.
+3. Scenarios have not been collected yet (`static_uncollected`), lack `@scenario`/`scenarios()` bindings (`unbound`), or `conftest.py` has a syntax/import error (`collection_error`).
+4. `pyproject.toml`, `pytest.ini`, `PYTEST_ADDOPTS`, or `gherkinPowerTools.pytest.additionalArguments` enables `pytest-xdist` (`-n`, `--dist`, `--forked`) or retry/repeat plugins (`--reruns`, `--count`, `--force-flaky`), which are unsupported in serial BDD execution mode.
+5. Both Behave and `pytest-bdd` signals exist in the same folder (`ambiguous`).
+**Diagnostic Steps:** Run **Gherkin PowerTools: Diagnose Workspace** (`Alt+Shift+D`) to inspect framework ownership, resolved interpreter path, and `importlib.metadata` package readiness.
+**Resolution:**
+1. Install a verified pair (`python -m pip install pytest==9.2.0 pytest-bdd==9.0.1` for Python 3.10+, or `pytest==8.3.5 pytest-bdd==8.1.0` for minimum Python 3.10) or set `gherkinPowerTools.pytest.pythonInterpreter`.
+2. In a trusted workspace, click **Refresh** in the Testing sidebar to run trusted `pytest --collect-only` collection.
+3. For projects with `-n auto` or `--reruns` in default `addopts`, point `gherkinPowerTools.pytest.configFile` to a serial pytest config file instead of mutating your CI defaults.
+4. For mixed Behave + `pytest-bdd` workspaces, set `"gherkinPowerTools.framework": "pytest-bdd"` or `"behave"` per workspace folder. See the [Python `pytest-bdd` Guide](pytest_bdd.md).
 
 ## How to Report a Bug
 If none of these steps resolve your issue, please run **Gherkin PowerTools: Diagnose Workspace**, copy the output, and [Report an Issue on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/issues).

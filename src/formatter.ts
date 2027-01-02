@@ -19,6 +19,25 @@ export interface FormatterOptions {
     emptyLinesBetweenScenarios: number;
 }
 
+export type FormatDocumentOutcomeStatus =
+    | 'unchanged'
+    | 'changed'
+    | 'disabled'
+    | 'parse_error'
+    | 'semantic_rejected'
+    | 'cancelled';
+
+export interface FormatDocumentResult {
+    readonly status: FormatDocumentOutcomeStatus;
+    readonly edits: vscode.TextEdit[];
+    readonly reason?: string;
+}
+
+type InternalFormatOutcome =
+    | { readonly kind: 'ok'; readonly lines: FormattedLine[]; readonly map: Map<number, NodeInfo>; readonly document: GherkinDocument }
+    | { readonly kind: 'parse_error'; readonly reason: string }
+    | { readonly kind: 'cancelled' };
+
 interface NodeInfo {
     type: 'Feature' | 'Rule' | 'Scenario' | 'Background' | 'Step' | 'Examples' | 'TableRow' | 'DocString' | 'FormattedTags' | 'Skip' | 'Comment';
     indent: number;
@@ -59,42 +78,75 @@ export class GherkinFormattingEditProvider
         };
     }
 
-    public async provideDocumentFormattingEdits(
+    public async formatDocumentWithResult(
         document: vscode.TextDocument,
         _options: vscode.FormattingOptions,
         token: vscode.CancellationToken
-    ): Promise<vscode.TextEdit[]> {
+    ): Promise<FormatDocumentResult> {
         const config = this.configService.getConfiguration(document.uri);
         if (config.formatter?.enabled === false) {
-            return [];
+            return {
+                status: 'disabled',
+                edits: [],
+                reason: 'Formatter is disabled by configuration.'
+            };
         }
+        if (token.isCancellationRequested) {
+            return {
+                status: 'cancelled',
+                edits: [],
+                reason: 'Formatting was cancelled.'
+            };
+        }
+
         const options = this.getOptions(document.uri);
         const text = document.getText();
         const hasBom = text.startsWith('\uFEFF');
         const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
         const hasFinalNewline = text.endsWith('\n');
 
-        const internalResult = await this.formatGherkinInternal(document, options, token);
-        if (internalResult === null || token.isCancellationRequested) return [];
+        const internalOutcome = await this.formatGherkinInternal(document, options, token);
+        if (internalOutcome.kind === 'cancelled' || token.isCancellationRequested) {
+            return {
+                status: 'cancelled',
+                edits: [],
+                reason: 'Formatting was cancelled.'
+            };
+        }
+        if (internalOutcome.kind === 'parse_error') {
+            return {
+                status: 'parse_error',
+                edits: [],
+                reason: internalOutcome.reason
+            };
+        }
 
-        const formattedText = internalResult.lines.map(l => l.text).join(eol);
+        const formattedText = internalOutcome.lines.map(l => l.text).join(eol);
         const withFinalNewline = hasFinalNewline && !formattedText.endsWith(eol) ? formattedText + eol : formattedText;
         const finalText = hasBom && !withFinalNewline.startsWith('\uFEFF') ? '\uFEFF' + withFinalNewline : withFinalNewline;
 
         if (finalText === text) {
-            return []; // Idempotent check
+            return {
+                status: 'unchanged',
+                edits: []
+            };
         }
 
         // Semantic safety guard: verify formatted output parses cleanly and preserves
         // exact Gherkin AST semantics before returning any document edit.
         const semanticCheck = await this.verifyFormattedDocumentSemantics(
-            internalResult.document,
+            internalOutcome.document,
             finalText,
             options
         );
         if (!semanticCheck.equivalent) {
-            logger.warn(`Formatter aborted non-destructively to preserve Gherkin semantics: ${semanticCheck.reason}`);
-            return [];
+            const detail = semanticCheck.reason || 'Formatted output did not preserve Gherkin AST semantics.';
+            logger.warn(`Formatter aborted non-destructively to preserve Gherkin semantics: ${detail}`);
+            return {
+                status: 'semantic_rejected',
+                edits: [],
+                reason: `Semantic verification failed: ${detail}`
+            };
         }
 
         const lastLine = document.lineAt(document.lineCount - 1);
@@ -102,7 +154,19 @@ export class GherkinFormattingEditProvider
         const end = new vscode.Position(document.lineCount - 1, lastLine.text.length);
         const range = new vscode.Range(start, end);
 
-        return [vscode.TextEdit.replace(range, finalText)];
+        return {
+            status: 'changed',
+            edits: [vscode.TextEdit.replace(range, finalText)]
+        };
+    }
+
+    public async provideDocumentFormattingEdits(
+        document: vscode.TextDocument,
+        options: vscode.FormattingOptions,
+        token: vscode.CancellationToken
+    ): Promise<vscode.TextEdit[]> {
+        const result = await this.formatDocumentWithResult(document, options, token);
+        return result.status === 'changed' ? result.edits : [];
     }
 
     /**
@@ -142,13 +206,38 @@ export class GherkinFormattingEditProvider
         const options = this.getOptions(document.uri);
         const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
 
-        const internalResult = await this.formatGherkinInternal(document, options, token);
-        if (internalResult === null || token.isCancellationRequested) return [];
+        const internalOutcome = await this.formatGherkinInternal(document, options, token);
+        if (internalOutcome.kind !== 'ok' || token.isCancellationRequested) return [];
 
-        const { lines: formattedLines, map: astMap } = internalResult;
+        const { lines: formattedLines, map: astMap } = internalOutcome;
 
-        let startLineOriginal = range.start.line + 1; // 1-indexed
-        let endLineOriginal = range.end.line + 1; // 1-indexed
+        if (document.lineCount === 0) {
+            return [];
+        }
+        const maxLineIdx = document.lineCount - 1;
+        const rawStart = range.start;
+        const rawEnd = range.end;
+        const isReversed =
+            rawStart.line > rawEnd.line ||
+            (rawStart.line === rawEnd.line && rawStart.character > rawEnd.character);
+        const normStart = isReversed ? rawEnd : rawStart;
+        const normEnd = isReversed ? rawStart : rawEnd;
+
+        const clampedStartIdx = Math.max(0, Math.min(normStart.line, maxLineIdx));
+        let clampedEndIdx = Math.max(clampedStartIdx, Math.min(normEnd.line, maxLineIdx));
+        // Standard VS Code selection semantics: a multi-line selection ending at column 0
+        // of the following line excludes that trailing line.
+        if (
+            normEnd.line > normStart.line &&
+            normEnd.line <= maxLineIdx &&
+            normEnd.character === 0 &&
+            clampedEndIdx > clampedStartIdx
+        ) {
+            clampedEndIdx--;
+        }
+
+        let startLineOriginal = clampedStartIdx + 1; // 1-indexed
+        let endLineOriginal = clampedEndIdx + 1; // 1-indexed
 
         // Expand Start if inside a multi-line safe unit (including tables/tags with intervening comments)
         const startNode = astMap.get(startLineOriginal);
@@ -169,6 +258,10 @@ export class GherkinFormattingEditProvider
                 }
             }
         }
+
+        // Ensure expanded bounds stay strictly within document line bounds
+        startLineOriginal = Math.max(1, Math.min(startLineOriginal, document.lineCount));
+        endLineOriginal = Math.max(startLineOriginal, Math.min(endLineOriginal, document.lineCount));
 
         const filteredLines = formattedLines.filter(l => l.originalLine >= startLineOriginal && l.originalLine <= endLineOriginal);
         if (filteredLines.length === 0) {
@@ -201,7 +294,7 @@ export class GherkinFormattingEditProvider
         ];
         const candidateText = candidateLines.join(eol);
         const semanticCheck = await this.verifyFormattedDocumentSemantics(
-            internalResult.document,
+            internalOutcome.document,
             candidateText,
             options
         );
@@ -397,19 +490,30 @@ export class GherkinFormattingEditProvider
 
     public async formatGherkin(document: vscode.TextDocument | { uri: vscode.Uri, version: number, getText(): string }, options: FormatterOptions, token: vscode.CancellationToken): Promise<FormattedLine[] | null> {
         const result = await this.formatGherkinInternal(document, options, token);
-        return result ? result.lines : null;
+        return result.kind === 'ok' ? result.lines : null;
     }
 
     private async formatGherkinInternal(
         document: vscode.TextDocument | { uri: vscode.Uri, version: number, getText(): string },
         options: FormatterOptions,
         token: vscode.CancellationToken
-    ): Promise<{ lines: FormattedLine[], map: Map<number, NodeInfo>, document: GherkinDocument } | null> {
+    ): Promise<InternalFormatOutcome> {
+        if (token.isCancellationRequested) {
+            return { kind: 'cancelled' };
+        }
         const text = document.getText();
         const { document: gherkinDocument, errors } = await astRepository.getAST(document);
 
         if (!gherkinDocument || errors.length > 0) {
-            return null;
+            const firstError = errors[0];
+            let reason = 'Parse error: failed to produce a valid Gherkin AST.';
+            if (firstError) {
+                const hasLinePrefix = /^\(\d+:\d+\):/.test(firstError.message);
+                reason = firstError.line !== undefined && !hasLinePrefix
+                    ? `Parse error at line ${firstError.line}: ${firstError.message}`
+                    : `Parse error: ${firstError.message}`;
+            }
+            return { kind: 'parse_error', reason };
         }
 
         const lines = text.split(/\r?\n/);
@@ -421,9 +525,10 @@ export class GherkinFormattingEditProvider
         const tableColWidthsByGroup = this.computeTableColumnWidths(astMap);
 
         const out: FormattedLine[] = [];
+        let droppedBlankLineNums: number[] = [];
 
         for (let i = 0; i < lines.length; i++) {
-            if (token.isCancellationRequested) return null;
+            if (token.isCancellationRequested) return { kind: 'cancelled' };
 
             const lineNum = i + 1;
             const rawLine = lines[i];
@@ -441,7 +546,12 @@ export class GherkinFormattingEditProvider
                     if (blankCount > node.emptyLinesBefore) {
                         for (let j = 0; j < blankCount - node.emptyLinesBefore; j++) out.pop();
                     } else if (blankCount < node.emptyLinesBefore) {
-                        for (let j = 0; j < node.emptyLinesBefore - blankCount; j++) out.push({ text: '', originalLine: lineNum });
+                        for (let j = 0; j < node.emptyLinesBefore - blankCount; j++) {
+                            // Reuse previously collapsed raw blank line numbers first so range formatting
+                            // on a single Scenario/Rule/Examples line stays idempotent when emptyLinesBefore >= 2.
+                            const mappedBlankLine = droppedBlankLineNums.shift() ?? lineNum;
+                            out.push({ text: '', originalLine: mappedBlankLine });
+                        }
                     }
                 }
             }
@@ -454,9 +564,13 @@ export class GherkinFormattingEditProvider
                 // Preserve at most 1 empty line in the middle of blocks (e.g. between steps)
                 if (out.length > 0 && out[out.length - 1].text.trim() !== '') {
                     out.push({ text: '', originalLine: lineNum });
+                } else if (out.length > 0) {
+                    droppedBlankLineNums.push(lineNum);
                 }
                 continue;
             }
+
+            droppedBlankLineNums = [];
 
             // 4. Handle Tables (using precomputed per-group column widths and preserving trailing inline comments)
             if (node && node.type === 'TableRow' && node.cells) {
@@ -477,13 +591,16 @@ export class GherkinFormattingEditProvider
 
                 if (node.type === 'DocString' && node.keyword && node.lines !== undefined) {
                     const mediaType = node.mediaType ? node.mediaType : '';
+                    const actualEndLine = node.originalEndLine !== undefined ? node.originalEndLine : lineNum + node.lines.length + 1;
                     out.push({ text: ' '.repeat(node.indent) + node.keyword + mediaType, originalLine: lineNum });
                     node.lines.forEach((cl, idx) => {
                         const escaped = this.escapeDocStringLine(cl, node.keyword!);
-                        out.push({ text: escaped === '' ? '' : ' '.repeat(node.indent) + escaped, originalLine: lineNum + 1 + idx });
+                        // Clamp emitted content lines within [lineNum, actualEndLine] so pretty-printed
+                        // JSON DocStrings that expand beyond originalEndLine are never clipped by range formatting.
+                        const mappedLine = Math.min(lineNum + 1 + idx, actualEndLine);
+                        out.push({ text: escaped === '' ? '' : ' '.repeat(node.indent) + escaped, originalLine: mappedLine });
                     });
 
-                    const actualEndLine = node.originalEndLine !== undefined ? node.originalEndLine : lineNum + node.lines.length + 1;
                     out.push({ text: ' '.repeat(node.indent) + node.keyword, originalLine: actualEndLine });
                     continue;
                 }
@@ -531,7 +648,7 @@ export class GherkinFormattingEditProvider
             out.pop();
         }
 
-        return { lines: out, map: astMap, document: gherkinDocument };
+        return { kind: 'ok', lines: out, map: astMap, document: gherkinDocument };
     }
 
 
@@ -599,17 +716,31 @@ export class GherkinFormattingEditProvider
             if (step.dataTable) {
                 const tableIndent = options.alignTableToKeyword ? stepIndent + (step.keyword?.length || 6) : stepIndent + 2;
                 const groupId = `table-${step.location.line}`;
-                step.dataTable.rows?.forEach(r => map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId }));
+                const rowLines: number[] = [];
+                step.dataTable.rows?.forEach(r => {
+                    map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId });
+                    rowLines.push(r.location.line);
+                });
+                if (rowLines.length > 1) {
+                    const minRow = Math.min(...rowLines);
+                    const maxRow = Math.max(...rowLines);
+                    for (let ln = minRow + 1; ln < maxRow; ln++) {
+                        const existing = map.get(ln);
+                        if (existing && existing.type === 'Comment' && !existing.groupId) {
+                            map.set(ln, { ...existing, groupId });
+                        }
+                    }
+                }
             }
             if (step.docString) {
                 const startLine = step.docString.location.line;
                 const delimiter = step.docString.delimiter;
 
-                // Locate the actual closing delimiter line in the source text so empty DocStrings
-                // ("""\n""") never overshoot originalEndLine and swallow the line after them.
+                // Locate the actual closing delimiter line in the source text using @cucumber/gherkin's
+                // startsWith(delimiter) rule so empty DocStrings and 4+ delimiter fences (e.g. """") match.
                 let originalEndLine: number | undefined;
                 for (let j = startLine + 1; j <= sourceLines.length; j++) {
-                    if (sourceLines[j - 1].trim() === delimiter) {
+                    if (sourceLines[j - 1].trim().startsWith(delimiter)) {
                         originalEndLine = j;
                         break;
                     }
@@ -665,10 +796,25 @@ export class GherkinFormattingEditProvider
 
                 const tableIndent = examplesIndent + 2;
                 const groupId = `table-${ex.location.line}`;
+                const rowLines: number[] = [];
                 if (ex.tableHeader) {
                     map.set(ex.tableHeader.location.line, { type: 'TableRow', indent: tableIndent, cells: ex.tableHeader.cells, groupId });
+                    rowLines.push(ex.tableHeader.location.line);
                 }
-                ex.tableBody?.forEach(r => map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId }));
+                ex.tableBody?.forEach(r => {
+                    map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId });
+                    rowLines.push(r.location.line);
+                });
+                if (rowLines.length > 1) {
+                    const minRow = Math.min(...rowLines);
+                    const maxRow = Math.max(...rowLines);
+                    for (let ln = minRow + 1; ln < maxRow; ln++) {
+                        const existing = map.get(ln);
+                        if (existing && existing.type === 'Comment' && !existing.groupId) {
+                            map.set(ln, { ...existing, groupId });
+                        }
+                    }
+                }
             });
         }
     }
@@ -735,13 +881,17 @@ export class GherkinFormattingEditProvider
             }
         }
         // Collapse blank lines strictly between multi-line tag blocks so merged tags
-        // never leave an unintended gap before the tagged Scenario, Rule, or Feature.
+        // never leave an unintended gap before the tagged Scenario, Rule, or Feature,
+        // and bind intervening comments to the same groupId for safe range expansion.
         if (tagLines.length > 1) {
             const firstTagLine = tagLines[0];
             const lastTagLine = tagLines[tagLines.length - 1];
             for (let line = firstTagLine + 1; line < lastTagLine; line++) {
-                if (!map.has(line) && (sourceLines[line - 1] ?? '').trim() === '') {
+                const existing = map.get(line);
+                if (!existing && (sourceLines[line - 1] ?? '').trim() === '') {
                     map.set(line, { type: 'Skip', indent: 0, groupId });
+                } else if (existing && existing.type === 'Comment' && !existing.groupId) {
+                    map.set(line, { ...existing, groupId });
                 }
             }
         }

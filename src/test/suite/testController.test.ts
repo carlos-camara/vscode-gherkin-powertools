@@ -282,7 +282,10 @@ Feature: Run Feature
         // Mock child_process.spawn to simulate Behave events
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -335,7 +338,10 @@ Feature: Fail Feature
         // Mock child_process.spawn to simulate Behave events
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -384,7 +390,10 @@ Feature: Fail Feature
 
             // Re-running the synthetic #error: child directly must unwrap to its parent scenario
             let rerunSpawnCount = 0;
-            cp.spawn = () => {
+            cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(cmd, args, opts);
+                }
                 rerunSpawnCount++;
                 const EventEmitter = require('events');
                 const child: any = new EventEmitter();
@@ -432,7 +441,10 @@ Feature: Error Feature
 
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -494,7 +506,10 @@ Feature: Skip Feature
 
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -701,7 +716,10 @@ Feature: Debug Feature
 
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -785,7 +803,10 @@ Feature: Debug Feature
         const originalSpawn = cp.spawn;
         const cts = new vscode.CancellationTokenSource();
 
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -871,7 +892,10 @@ Feature: Debug Feature
 
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -962,7 +986,10 @@ Feature: Debug Feature
 
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -1285,7 +1312,10 @@ Feature: Debug Feature
             endCount = 0;
             nativeOutcomes = [];
             let afterExitKillCount = 0;
-            cp.spawn = () => {
+            cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(cmd, args, opts);
+                }
                 const child: any = new EventEmitter();
                 child.stdout = new EventEmitter();
                 child.stderr = new EventEmitter();

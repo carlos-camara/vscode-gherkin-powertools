@@ -8,6 +8,47 @@ const cp = require('child_process');
 
 const VALID_SEVERITIES = new Set(['info', 'low', 'moderate', 'high', 'critical']);
 const SEVERITY_RANK = { info: 0, low: 1, moderate: 2, high: 3, critical: 4 };
+const DEFAULT_ALLOWED_RUNTIME_LICENSES = ['MIT', 'ISC', 'BSD-2-Clause', 'BSD-3-Clause', 'Apache-2.0', '0BSD'];
+
+/**
+ * Verifies that every direct and transitive runtime package in `graph.runtimePackages`
+ * declares a license permitted by `policy.allowedRuntimeLicenses`.
+ */
+function verifyRuntimeLicenses(packageLock, graph, policy) {
+    const allowedList = Array.isArray(policy && policy.allowedRuntimeLicenses) && policy.allowedRuntimeLicenses.length > 0
+        ? policy.allowedRuntimeLicenses
+        : DEFAULT_ALLOWED_RUNTIME_LICENSES;
+    const allowedSet = new Set(allowedList.map(l => String(l).trim()));
+    const packages = (packageLock && packageLock.packages) || {};
+    const issues = [];
+
+    for (const [pkgName, record] of graph.runtimePackages.entries()) {
+        const lockKeys = Array.isArray(record.lockKeys) ? record.lockKeys : [];
+        if (lockKeys.length === 0) {
+            issues.push({
+                package: pkgName,
+                license: 'UNKNOWN',
+                issue: `Runtime package "${pkgName}" is missing from package-lock.json packages map.`
+            });
+            continue;
+        }
+        for (const lk of lockKeys) {
+            const entry = packages[lk];
+            const rawLicense = entry && typeof entry.license === 'string' ? entry.license.trim() : '';
+            const license = rawLicense || 'UNKNOWN';
+            if (!allowedSet.has(license)) {
+                issues.push({
+                    package: pkgName,
+                    version: entry && entry.version ? entry.version : null,
+                    license,
+                    issue: `Runtime package "${pkgName}" declares disallowed or unknown license "${license}".`
+                });
+            }
+        }
+    }
+
+    return issues;
+}
 
 /**
  * Extracts package name from a lockfile v2/v3 `packages` entry key
@@ -56,7 +97,7 @@ function resolveLockPackageKey(packages, parentKey, depName) {
  * Traverses `packageJson.dependencies` across `packageLock.packages` to build
  * the exact runtime (production) dependency graph vs dev-only packages.
  */
-function buildRuntimeDependencyGraph(packageJson, packageLock) {
+function buildRuntimeDependencyGraph(packageJson, packageLock, vendoredPackageNames = []) {
     if (!packageJson || typeof packageJson !== 'object') {
         throw new Error('Invalid package.json object.');
     }
@@ -66,11 +107,21 @@ function buildRuntimeDependencyGraph(packageJson, packageLock) {
 
     const packages = packageLock.packages;
     const directDeps = Object.keys(packageJson.dependencies || {});
+    const extraVendoredRoots = Array.isArray(vendoredPackageNames)
+        ? vendoredPackageNames.filter(
+              name =>
+                  typeof name === 'string' &&
+                  name.trim().length > 0 &&
+                  !directDeps.includes(name) &&
+                  resolveLockPackageKey(packages, '', name) !== null
+          )
+        : [];
+    const runtimeRootDeps = [...directDeps, ...extraVendoredRoots];
     const runtimePackages = new Map();
     const visitedKeys = new Set();
 
     const queue = [];
-    for (const dep of directDeps) {
+    for (const dep of runtimeRootDeps) {
         const key = resolveLockPackageKey(packages, '', dep);
         if (key) {
             queue.push({ key, chain: [dep] });
@@ -185,12 +236,16 @@ function validatePolicy(policy, now = new Date()) {
             errors.push(`Policy exception at index ${i} is missing a valid "package".`);
             continue;
         }
-        if (typeof ex.reason !== 'string' || !ex.reason.trim() || typeof ex.mitigation !== 'string' || !ex.mitigation.trim()) {
-            errors.push(`Policy exception for "${ex.package}" must document both "reason" and "mitigation".`);
+        if (typeof ex.advisoryId !== 'string' || !/^(?:GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-\d{4}-\d{4,}|\d+)$/i.test(ex.advisoryId.trim())) {
+            errors.push(`Policy exception for "${ex.package}" must specify a valid "advisoryId" (e.g. GHSA-xxxx-xxxx-xxxx, CVE-YYYY-NNNN, or numeric ID).`);
             continue;
         }
-        if (ex.scope !== undefined && ex.scope !== 'runtime' && ex.scope !== 'dev' && ex.scope !== 'any') {
-            errors.push(`Policy exception for "${ex.package}" has invalid scope "${ex.scope}".`);
+        if (ex.scope !== 'runtime' && ex.scope !== 'dev') {
+            errors.push(`Policy exception for "${ex.package}" must specify explicit scope "runtime" or "dev" (got "${ex.scope}").`);
+            continue;
+        }
+        if (typeof ex.reason !== 'string' || !ex.reason.trim() || typeof ex.mitigation !== 'string' || !ex.mitigation.trim()) {
+            errors.push(`Policy exception for "${ex.package}" must document both "reason" and "mitigation".`);
             continue;
         }
         if (typeof ex.expiresOn !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(ex.expiresOn)) {
@@ -325,6 +380,17 @@ function verifyVendoredAssets(rootDir, packageLock, policy) {
         if (asset.versionHeaderPattern) {
             const m = contentHead.match(new RegExp(asset.versionHeaderPattern));
             actualVersion = m ? m[1] : null;
+            if (!actualVersion) {
+                results.push({
+                    path: relPath,
+                    packageName: asset.packageName,
+                    ok: false,
+                    expectedVersion,
+                    actualVersion: null,
+                    issue: `Vendored asset ${relPath} is missing expected version header matching /${asset.versionHeaderPattern}/.`
+                });
+                continue;
+            }
         }
 
         if (expectedVersion && actualVersion && expectedVersion !== actualVersion) {
@@ -341,6 +407,7 @@ function verifyVendoredAssets(rootDir, packageLock, policy) {
 
         if (asset.sourceInNodeModules) {
             const upstreamPath = path.resolve(rootDir, asset.sourceInNodeModules);
+            const nodeModulesRoot = path.resolve(rootDir, 'node_modules');
             if (fs.existsSync(upstreamPath)) {
                 const vendoredHash = sha256File(absPath);
                 const upstreamHash = sha256File(upstreamPath);
@@ -355,6 +422,16 @@ function verifyVendoredAssets(rootDir, packageLock, policy) {
                     });
                     continue;
                 }
+            } else if (fs.existsSync(nodeModulesRoot)) {
+                results.push({
+                    path: relPath,
+                    packageName: asset.packageName,
+                    ok: false,
+                    expectedVersion,
+                    actualVersion,
+                    issue: `Configured upstream source for vendored asset ${relPath} is missing at ${asset.sourceInNodeModules}.`
+                });
+                continue;
             }
         }
 
@@ -436,9 +513,13 @@ function evaluateDependencyAudit(params) {
         now = new Date()
     } = params;
 
-    const graph = buildRuntimeDependencyGraph(packageJson, packageLock);
+    const vendoredPackageNames = Array.isArray(policy && policy.vendoredAssets)
+        ? policy.vendoredAssets.map(a => a && a.packageName).filter(Boolean)
+        : [];
+    const graph = buildRuntimeDependencyGraph(packageJson, packageLock, vendoredPackageNames);
     const policyCheck = validatePolicy(policy, now);
     const vendoredAssetIssues = vendoredAssetChecks.filter(c => !c.ok);
+    const runtimeLicenseIssues = verifyRuntimeLicenses(packageLock, graph, policy);
 
     if (!policyCheck.valid) {
         return {
@@ -453,6 +534,7 @@ function evaluateDependencyAudit(params) {
             policyErrors: policyCheck.errors,
             expiredExceptions: policyCheck.expiredExceptions,
             vendoredAssetIssues,
+            runtimeLicenseIssues,
             scannerError: null
         };
     }
@@ -470,6 +552,7 @@ function evaluateDependencyAudit(params) {
             policyErrors: [],
             expiredExceptions: policyCheck.expiredExceptions,
             vendoredAssetIssues,
+            runtimeLicenseIssues,
             scannerError: auditResult || { available: false, code: 'UNAVAILABLE', reason: 'Scanner not invoked.' }
         };
     }
@@ -533,7 +616,8 @@ function evaluateDependencyAudit(params) {
     const hasFailure =
         blockingFindings.length > 0 ||
         policyCheck.expiredExceptions.length > 0 ||
-        vendoredAssetIssues.length > 0;
+        vendoredAssetIssues.length > 0 ||
+        runtimeLicenseIssues.length > 0;
 
     return {
         status: hasFailure ? 'fail' : 'pass',
@@ -547,6 +631,7 @@ function evaluateDependencyAudit(params) {
         policyErrors: [],
         expiredExceptions: policyCheck.expiredExceptions,
         vendoredAssetIssues,
+        runtimeLicenseIssues,
         scannerError: null
     };
 }
@@ -659,6 +744,12 @@ if (require.main === module) {
                 console.error(`  - ${item.issue}`);
             }
         }
+        if (evaluation.runtimeLicenseIssues && evaluation.runtimeLicenseIssues.length > 0) {
+            console.error('Runtime license policy violations:');
+            for (const item of evaluation.runtimeLicenseIssues) {
+                console.error(`  - ${item.issue}`);
+            }
+        }
         if (evaluation.findings.length > 0) {
             console.log(`Advisories evaluated: ${evaluation.findings.length} (${evaluation.blockingFindings.length} blocking, ${evaluation.mitigatedFindings.length} mitigated)`);
             for (const f of evaluation.findings) {
@@ -683,6 +774,7 @@ module.exports = {
     validatePolicy,
     parseNpmAuditOutput,
     verifyVendoredAssets,
+    verifyRuntimeLicenses,
     evaluateDependencyAudit,
     runNpmAuditScanner,
     runDependencyAuditCli

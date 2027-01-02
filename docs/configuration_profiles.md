@@ -40,7 +40,7 @@ Gherkin PowerTools exposes profiles for Formatting (`profile`).
 ### Formatting Profiles (`profile`)
 You can specify a base `profile` to inherit a predefined set of formatting rules:
 
-- `custom` (Default): Extension defaults — configure individual settings manually.
+- `custom` (Default): Extension defaults; configure individual settings manually.
 - `strict`: Strict consistency: 4-space indent, alphabetical tags, 1 blank line between scenarios.
 - `team`: Standard team baseline: sensible defaults for large projects without being restrictive.
 - `minimal`: Low-interference: 2-space indent, table and DocString keyword alignment off, tags on one line, no blank line enforcement.

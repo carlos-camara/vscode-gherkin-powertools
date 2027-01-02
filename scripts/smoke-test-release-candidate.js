@@ -20,10 +20,15 @@ const {
     buildFreshEnvironment,
     verifyBundleHasNoUndeclaredDependencies
 } = require('./verify-reproducible-build');
+const {
+    PROVENANCE_SCHEMA_VERSION,
+    extractReleaseNotesForVersion,
+    computeReleaseNotesSha256,
+    verifyReleaseNotesBinding
+} = require('./verify-release-notes');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const SMOKE_REPORT_FILENAME = 'smoke-test-report.json';
-const MAX_RELEASE_NOTES_CHARS = 120000;
 
 function computeFileSha256(filePath) {
     const hash = crypto.createHash('sha256');
@@ -152,51 +157,6 @@ function findPythonExecutable() {
     return null;
 }
 
-function extractReleaseNotesForVersion(changelogPath, version) {
-    if (!fs.existsSync(changelogPath)) {
-        throw new Error(`CHANGELOG.md not found at ${changelogPath}`);
-    }
-    const changelog = fs.readFileSync(changelogPath, 'utf8');
-    const lines = changelog.split(/\r?\n/);
-    let capturing = false;
-    let matchCount = 0;
-    const notes = [];
-
-    for (const line of lines) {
-        if (line.startsWith(`## [${version}]`)) {
-            matchCount++;
-            if (matchCount === 1) {
-                capturing = true;
-                continue;
-            }
-            capturing = false;
-            continue;
-        }
-        if (capturing && line.startsWith('## [')) {
-            capturing = false;
-            continue;
-        }
-        if (capturing) {
-            notes.push(line);
-        }
-    }
-
-    if (matchCount === 0 || notes.join('\n').trim().length === 0) {
-        throw new Error(`No changelog entry found for [${version}] in ${changelogPath}`);
-    }
-    if (matchCount > 1) {
-        throw new Error(`Duplicate changelog version header found for [${version}] in ${changelogPath}`);
-    }
-
-    const extracted = notes.join('\n').trim();
-    if (extracted.length > MAX_RELEASE_NOTES_CHARS) {
-        throw new Error(
-            `Release notes for [${version}] are ${extracted.length} characters, exceeding safe limit ${MAX_RELEASE_NOTES_CHARS}`
-        );
-    }
-    return extracted;
-}
-
 /**
  * Strictly validates that a release candidate directory contains a fresh, consistent,
  * untampered VSIX artifact matching provenance.json, checksums.txt, release_notes.md,
@@ -234,14 +194,6 @@ function verifyCandidateFreshness(artifactDir, options = {}) {
         return { passed: false, violations, provenance: null, vsixPath: null };
     }
 
-    if (fs.readFileSync(releaseNotesPath, 'utf8').trim().length === 0) {
-        violations.push({
-            code: 'EMPTY_ARTIFACT',
-            artifact: 'release_notes.md',
-            message: 'release_notes.md is empty.'
-        });
-    }
-
     let provenance;
     try {
         provenance = JSON.parse(fs.readFileSync(provenancePath, 'utf8'));
@@ -267,6 +219,13 @@ function verifyCandidateFreshness(artifactDir, options = {}) {
             message: 'provenance.json is missing required fields (version, tag, vsixName, 64-hex sha256, 40-hex commit).'
         });
         return { passed: false, violations, provenance: null, vsixPath: null };
+    }
+
+    const notesBinding = verifyReleaseNotesBinding(artifactDir, provenance, {
+        allowLegacyProvenance: Boolean(options.allowLegacyProvenance)
+    });
+    if (!notesBinding.passed) {
+        violations.push(...notesBinding.violations);
     }
 
     if (options.expectedVersion && provenance.version !== options.expectedVersion) {
@@ -352,7 +311,8 @@ function verifyCandidateFreshness(artifactDir, options = {}) {
         violations,
         provenance: {
             ...provenance,
-            actualSha256
+            actualSha256,
+            actualReleaseNotesSha256: notesBinding.actualReleaseNotesSha256
         },
         vsixPath
     };
@@ -420,6 +380,17 @@ function verifySmokeReport(artifactDir, options = {}) {
             code: 'STALE_SMOKE_REPORT',
             artifact: SMOKE_REPORT_FILENAME,
             message: `Smoke report SHA-256 '${report.sha256}' does not match candidate VSIX SHA-256 '${prov.sha256}'. Candidate was rebuilt and must be re-tested.`
+        });
+    }
+    if (
+        prov.releaseNotesSha256 &&
+        report.releaseNotesSha256 &&
+        String(report.releaseNotesSha256).toLowerCase() !== String(prov.releaseNotesSha256).toLowerCase()
+    ) {
+        violations.push({
+            code: 'STALE_SMOKE_REPORT',
+            artifact: SMOKE_REPORT_FILENAME,
+            message: `Smoke report releaseNotesSha256 '${report.releaseNotesSha256}' does not match candidate '${prov.releaseNotesSha256}'.`
         });
     }
     if (
@@ -574,16 +545,19 @@ function buildReleaseCandidate(options = {}) {
     }
 
     const releaseNotes = extractReleaseNotesForVersion(path.join(repoRoot, 'CHANGELOG.md'), version);
+    const releaseNotesSha256 = computeReleaseNotesSha256(releaseNotes);
     const entries = readZipEntries(vsixPath);
     const sha256 = computeFileSha256(vsixPath);
     const contentDigest = computeCanonicalContentDigest(entries);
     const toolchain = collectToolchainVersions(repoRoot);
 
     const provenance = {
+        provenanceSchemaVersion: PROVENANCE_SCHEMA_VERSION,
         version,
         tag,
         vsixName,
         sha256,
+        releaseNotesSha256,
         contentDigest,
         commit: gitState.commit,
         branch: gitState.branch,
@@ -840,6 +814,52 @@ function runReleaseCandidateSmokeTests(options = {}) {
                         'Python binary not present in environment; verified formatter file exists in installed package'
                     );
                 }
+
+                // 5b. Verify installed bundled pytest-bdd collector & reporter plugins compile, import, and expose versioned protocol
+                const collectorPath = path.join(installedExtDir, 'assets', 'vscode_pytest_bdd_collector.py');
+                const reporterPath = path.join(installedExtDir, 'assets', 'vscode_pytest_bdd_reporter.py');
+                if (!fs.existsSync(collectorPath) || !fs.existsSync(reporterPath)) {
+                    recordCheck(
+                        'bundled-python-pytest-bdd-plugins',
+                        false,
+                        'Installed assets/vscode_pytest_bdd_collector.py or vscode_pytest_bdd_reporter.py missing'
+                    );
+                } else if (pythonBin) {
+                    const pytestPluginsScript = [
+                        'import py_compile',
+                        'import vscode_pytest_bdd_collector as c',
+                        'import vscode_pytest_bdd_reporter as r',
+                        'py_compile.compile(c.__file__, doraise=True)',
+                        'py_compile.compile(r.__file__, doraise=True)',
+                        'ok = (c.SCHEMA_VERSION == 1 and r.SCHEMA_VERSION == 1 and callable(c.pytest_configure) and callable(r.pytest_configure))',
+                        'print(ok)'
+                    ].join('\n');
+                    const pyPluginsRes = cp.spawnSync(pythonBin, ['-c', pytestPluginsScript], {
+                        cwd: tempRoot,
+                        encoding: 'utf8',
+                        shell: false,
+                        env: {
+                            ...process.env,
+                            PYTHONPATH: path.join(installedExtDir, 'assets'),
+                            PYTHONDONTWRITEBYTECODE: '1'
+                        },
+                        timeout: 15000
+                    });
+                    const pluginsOk = pyPluginsRes.status === 0 && pyPluginsRes.stdout.trim() === 'True';
+                    recordCheck(
+                        'bundled-python-pytest-bdd-plugins',
+                        pluginsOk,
+                        pluginsOk
+                            ? `Compiled and imported pytest-bdd collector & reporter (SCHEMA_VERSION=1) via ${pythonBin}`
+                            : `pytest-bdd plugin check failed (exit=${pyPluginsRes.status}): ${(pyPluginsRes.stderr || pyPluginsRes.stdout || '').trim()}`
+                    );
+                } else {
+                    recordCheck(
+                        'bundled-python-pytest-bdd-plugins',
+                        true,
+                        'Python binary not present in environment; verified pytest-bdd plugin files exist in installed package'
+                    );
+                }
             } else {
                 recordCheck(
                     'installed-manifest-and-assets',
@@ -905,6 +925,7 @@ function runReleaseCandidateSmokeTests(options = {}) {
         commit: prov.commit,
         vsixName: prov.vsixName,
         sha256: prov.sha256,
+        releaseNotesSha256: prov.releaseNotesSha256 || null,
         contentDigest: prov.contentDigest || null,
         installMethod,
         checks,
@@ -935,6 +956,7 @@ function parseCliArgs(argv) {
         allowDirty: false,
         skipBuild: false,
         requireVsCodeCli: false,
+        allowLegacyProvenance: false,
         json: false
     };
 
@@ -958,6 +980,8 @@ function parseCliArgs(argv) {
             args.skipBuild = true;
         } else if (token === '--require-vscode-cli') {
             args.requireVsCodeCli = true;
+        } else if (token === '--allow-legacy-provenance') {
+            args.allowLegacyProvenance = true;
         } else if (token === '--json') {
             args.json = true;
         } else {
@@ -1002,7 +1026,8 @@ function main() {
     } else {
         result = verifySmokeReport(args.artifactDir, {
             expectedCommit: args.expectedCommit,
-            expectedVersion: args.expectedVersion
+            expectedVersion: args.expectedVersion,
+            allowLegacyProvenance: args.allowLegacyProvenance
         });
     }
 

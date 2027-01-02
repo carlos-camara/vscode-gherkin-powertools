@@ -12,12 +12,20 @@ import {
 import { escapeRegexLiteral } from './stepMatcher';
 import { dialectService } from './dialect';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
+import { buildSafeInlineCodeSpan, createUntrustedMarkdownString } from './webview/security';
 
 export interface ComputedInlayHint {
     line: number;
     character: number;
     label: string;
     tooltip: string;
+}
+
+export interface StepParameterSpan {
+    readonly name: string;
+    readonly typeHint?: string;
+    readonly startOffset: number;
+    readonly endOffset: number;
 }
 
 interface CompiledCapturingRegex {
@@ -100,16 +108,14 @@ function buildCapturingRegexForParse(
 }
 
 /**
- * Pure computation of parameter inlay hints for a single Gherkin step line.
+ * Pure computation of matched Python parameter spans for a single Gherkin step text.
+ * Shared between parameter inlay hints and the Convert Scenario to Scenario Outline refactor.
  */
-export function computeStepInlayHints(
-    lineText: string,
-    lineNumber: number,
-    stepTextStartCol: number,
+export function computeStepParameterSpans(
     stepText: string,
     stepDef: StepDefinition,
     customTypes?: ReadonlyMap<string, CustomTypeDefinition>
-): ComputedInlayHint[] {
+): StepParameterSpan[] {
     if (stepDef.evaluable === false || stepDef.matcherType === 'custom') {
         return [];
     }
@@ -140,7 +146,7 @@ export function computeStepInlayHints(
         return [];
     }
 
-    const hints: ComputedInlayHint[] = [];
+    const spans: StepParameterSpan[] = [];
     for (let idx = 0; idx < params.length; idx++) {
         const param = params[idx];
         const groupRange = stepDef.matcherType === 're'
@@ -150,17 +156,46 @@ export function computeStepInlayHints(
         const [startOffset, endOffset] = groupRange;
         if (startOffset === endOffset) continue;
 
-        const capturedValue = stepText.slice(startOffset, endOffset).trim();
+        spans.push({
+            name: param.name,
+            typeHint: param.typeHint,
+            startOffset,
+            endOffset
+        });
+    }
+
+    return spans;
+}
+
+/**
+ * Pure computation of parameter inlay hints for a single Gherkin step line.
+ */
+export function computeStepInlayHints(
+    lineText: string,
+    lineNumber: number,
+    stepTextStartCol: number,
+    stepText: string,
+    stepDef: StepDefinition,
+    customTypes?: ReadonlyMap<string, CustomTypeDefinition>
+): ComputedInlayHint[] {
+    const spans = computeStepParameterSpans(stepText, stepDef, customTypes);
+    if (spans.length === 0) {
+        return [];
+    }
+
+    const hints: ComputedInlayHint[] = [];
+    for (const span of spans) {
+        const capturedValue = stepText.slice(span.startOffset, span.endOffset).trim();
         // Skip Scenario Outline `<placeholder>` values since they are already self-descriptive
         if (/^<[^<>]+>$/.test(capturedValue)) {
             continue;
         }
 
-        const label = param.typeHint ? `${param.name} (${param.typeHint}):` : `${param.name}:`;
-        const tooltip = `Python parameter \`${param.name}\`${param.typeHint ? ` (type specifier \`${param.typeHint}\`)` : ''} from \`${stepDef.functionName || 'step_impl'}\``;
+        const label = span.typeHint ? `${span.name} (${span.typeHint}):` : `${span.name}:`;
+        const tooltip = `Python parameter ${buildSafeInlineCodeSpan(span.name)}${span.typeHint ? ` (type specifier ${buildSafeInlineCodeSpan(span.typeHint)})` : ''} from ${buildSafeInlineCodeSpan(stepDef.functionName || 'step_impl')}`;
 
         // Guard against out-of-bounds line offsets
-        const charPos = stepTextStartCol + startOffset;
+        const charPos = stepTextStartCol + span.startOffset;
         if (charPos >= 0 && charPos <= lineText.length) {
             hints.push({
                 line: lineNumber,
@@ -225,7 +260,7 @@ export class GherkinInlayHintsProvider implements vscode.InlayHintsProvider {
             if (stepTextStartCol === -1) continue;
 
             const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
-                ? this.symbolCache.getCustomTypes()
+                ? this.symbolCache.getCustomTypes(document.uri)
                 : undefined;
             const computed = computeStepInlayHints(lineText, lineNum, stepTextStartCol, stepText, defs[0], customTypes);
             for (const c of computed) {
@@ -235,7 +270,9 @@ export class GherkinInlayHintsProvider implements vscode.InlayHintsProvider {
                     vscode.InlayHintKind.Parameter
                 );
                 hint.paddingRight = true;
-                hint.tooltip = new vscode.MarkdownString(c.tooltip);
+                const tooltipMd = createUntrustedMarkdownString();
+                tooltipMd.appendMarkdown(c.tooltip);
+                hint.tooltip = tooltipMd;
                 hints.push(hint);
             }
         }

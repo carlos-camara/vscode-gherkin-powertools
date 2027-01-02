@@ -178,5 +178,14 @@ suite('Webview Visual Style Unification & Theme Adaptation Suite', () => {
 
         const recoveredHtml = getDashboardHtml(makeSampleMetrics(), [], '1.8.9');
         assert.ok(recoveredHtml.includes('--gpt-status-passed:'), 'Subsequent valid render must succeed cleanly');
+
+        // CSP compatibility & token completeness across Inspector and Dashboard CSS
+        const inspectorCss = getExecutionInspectorStyles();
+        assert.strictEqual(inspectorCss.includes('url("data:image/svg+xml'), false, 'Inspector CSS must not rely on data:image/svg+xml URLs blocked by strict CSP');
+        assert.ok(inspectorCss.includes('--ei-font: var(--gpt-font-family);'), 'Inspector must declare --ei-font token');
+        assert.ok(inspectorCss.includes('--ei-surface-elevated: var(--gpt-surface);'), 'Inspector must declare --ei-surface-elevated token');
+        assert.ok(inspectorCss.includes('--ei-surface-2: var(--gpt-card);'), 'Inspector must declare --ei-surface-2 token');
+        assert.strictEqual(inspectorCss.includes('rgba(0, 0, 0, 0.28)'), false, 'Inspector popovers must use shared shadow tokens instead of hardcoded rgba');
+        assert.strictEqual(recoveredHtml.includes('rgba(128,128,128,0.12)'), false, 'Dashboard pills must use shared theme tokens instead of hardcoded neutral rgba');
     });
 });

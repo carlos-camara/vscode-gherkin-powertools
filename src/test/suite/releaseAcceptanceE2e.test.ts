@@ -26,18 +26,27 @@ import {
     BehaveEventNormalizer,
     BehaveExecutionAdapter
 } from '../../executionInspector/behaveAdapter';
+import { PytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
+import { collectPytestBddScenarios } from '../../frameworks/pytestBddCollection';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import {
     computeExecutionCounts,
     computeRunAnalytics,
+    formatExecutionReportCsv,
+    formatExecutionReportJson,
     formatExecutionSummaryMarkdown
 } from '../../executionInspector/analytics';
 import { buildInspectorSnapshot } from '../../executionInspector/webview/viewModels';
 import { validateSarif210Document } from '../../cli/sarif';
 import { toSafeReportArtifactPath } from '../../cli/security';
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
 
 function detectPythonBehave(): { executable: string; available: boolean } {
-    const candidates = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'];
+    const envExe = process.env.GHERKIN_PT_BEHAVE_PYTHON?.trim();
+    const candidates = [
+        ...(envExe ? [envExe] : []),
+        ...(process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'])
+    ];
     for (const exe of candidates) {
         const probe = cp.spawnSync(exe, ['-m', 'behave', '--version'], { encoding: 'utf8', timeout: 5000 });
         if (probe.status === 0) {
@@ -449,7 +458,8 @@ suite('End-to-End Release Acceptance Test Suite', function () {
             assert.strictEqual(metrics.totalScenarios, 4);
             const engine = new AntiPatternEngine();
             const recs = engine.generateAntiPatterns(graph, metrics, {});
-            const dashboardHtml = getDashboardHtml(metrics, recs, '1.8.9', [], 0);
+            const pkgVersion = String(JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../package.json'), 'utf8')).version || '1.9.0');
+            const dashboardHtml = getDashboardHtml(metrics, recs, pkgVersion, [], 0);
             assert.ok(dashboardHtml.includes('Gherkin Health'));
             assert.strictEqual(
                 dashboardHtml.includes('expected total 42, got 99'),
@@ -666,11 +676,56 @@ suite('End-to-End Release Acceptance Test Suite', function () {
             assert.strictEqual(dbgResult.abortedBeforeStart, true);
             assert.strictEqual(debugDiags[0]?.code, 'ERR_WORKSPACE_UNTRUSTED');
 
+            // 2b. pytest-bdd collection, run, and debug are also blocked cleanly in untrusted workspaces
+            const ptCollect = await collectPytestBddScenarios({
+                trusted: false,
+                projectRootUri: projectUri,
+                extensionPath: path.resolve(__dirname, '../../../'),
+                isWorkspaceTrustedOverride: false
+            });
+            assert.strictEqual(ptCollect.status, 'untrusted');
+            assert.strictEqual(ptCollect.spawnedProcess, false);
+
+            const ptAdapter = new PytestBddExecutionAdapter({
+                extensionPath: path.resolve(__dirname, '../../../'),
+                isWorkspaceTrustedOverride: false
+            });
+            const ptRunToken = new vscode.CancellationTokenSource();
+            const ptRunRes = await ptAdapter.runTarget({
+                runId: 'untrusted-pt-run',
+                targetUri: featureUri,
+                workspaceFolder: folder,
+                configService,
+                token: ptRunToken.token,
+                targetNodeIds: ['tests/test_sample.py::test_ok'],
+                resolveScenario: () => undefined,
+                onOutput: () => {},
+                onEvent: () => {}
+            });
+            ptRunToken.dispose();
+            assert.strictEqual(ptRunRes.abortedBeforeStart, true);
+
+            const ptDbgToken = new vscode.CancellationTokenSource();
+            const ptDbgRes = await ptAdapter.debugTarget({
+                runId: 'untrusted-pt-dbg',
+                targetUri: featureUri,
+                workspaceFolder: folder,
+                configService,
+                token: ptDbgToken.token,
+                targetNodeIds: ['tests/test_sample.py::test_ok'],
+                resolveScenario: () => undefined,
+                onOutput: () => {},
+                onEvent: () => {}
+            });
+            ptDbgToken.dispose();
+            assert.strictEqual(ptDbgRes.abortedBeforeStart, true);
+            ptAdapter.dispose();
+
             // 3. Dashboard autoFix blocked while read-only metrics and HTML still work
             await graph.initialize();
             const metrics = await calculateHealthMetrics(graph, symbolCache);
             assert.strictEqual(metrics.totalFiles, 1);
-            assert.ok(getDashboardHtml(metrics, [], '1.8.9', [], 0).includes('Gherkin Health'));
+            assert.ok(getDashboardHtml(metrics, [], '1.9.0', [], 0).includes('Gherkin Health'));
 
             let fixCalled = false;
             const autoFixAllowed = await handleHealthDashboardMessage(
@@ -708,7 +763,7 @@ suite('End-to-End Release Acceptance Test Suite', function () {
             JSON.stringify({
                 behave: {
                     execution: {
-                        executable: 'nonexistent_behave_binary_xyz_189',
+                        executable: 'nonexistent_behave_binary_xyz_190',
                         arguments: []
                     }
                 }
@@ -751,6 +806,117 @@ suite('End-to-End Release Acceptance Test Suite', function () {
             assert.strictEqual(relFromUri, 'features/checkout.feature');
         } finally {
             diagCollection.dispose();
+        }
+    });
+
+    test('pytest-bdd end-to-end release acceptance: CLI SARIF, collection, live execution, and Inspector exports', async function () {
+        this.timeout(45000);
+        setWorkspaceTrusted(true);
+
+        const repoRoot = path.resolve(__dirname, '../../../');
+        const pytestFixtureDir = path.join(repoRoot, 'src', 'test', 'fixtures', 'python-bdd', 'pytest_bdd_project');
+        const cliEntry = path.join(repoRoot, 'dist', 'cli.js');
+        assert.strictEqual(fs.existsSync(pytestFixtureDir), true, 'Committed pytest_bdd_project fixture must exist');
+
+        // 1. Standalone CLI SARIF 2.1.0 acceptance on committed pytest-bdd fixture (zero Python execution)
+        const cliRes = cp.spawnSync(
+            process.env.npm_node_execpath || process.execPath,
+            [cliEntry, 'analyze', '--format', 'sarif', '--fail-on', 'none'],
+            {
+                cwd: pytestFixtureDir,
+                encoding: 'utf8',
+                shell: false,
+                timeout: 20000,
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+            }
+        );
+        assert.strictEqual(cliRes.status, 0, `CLI analyze on pytest-bdd fixture failed: ${cliRes.stderr}`);
+        const sarif = JSON.parse(cliRes.stdout);
+        const sarifValidation = validateSarif210Document(sarif);
+        assert.strictEqual(sarifValidation.valid, true, `CLI SARIF invalid: ${sarifValidation.errors.join('; ')}`);
+
+        // 2. Live pytest-bdd collection, execution, Inspector snapshot, and Markdown/JSON/CSV exports when provisioned
+        const localPytest = probeLocalPytest();
+        if (!ensureLocalPytestAvailable(localPytest, { requirePytestBdd: true, context: 'releaseAcceptanceE2e pytest-bdd' })) {
+            return;
+        }
+
+        const fixtureUri = vscode.Uri.file(pytestFixtureDir);
+        const collection = await collectPytestBddScenarios({
+            trusted: true,
+            projectRootUri: fixtureUri,
+            extensionPath: repoRoot,
+            explicitInterpreter: localPytest.pythonExe,
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(collection.ok, true, `pytest-bdd collection failed: ${collection.message}`);
+        const collectedItems = collection.report?.items ?? [];
+        assert.ok(collectedItems.length >= 2, 'Committed pytest_bdd_project fixture must collect BDD scenarios');
+        assert.strictEqual(
+            collectedItems.some(i => i.nodeid.includes('ordinary')),
+            false,
+            'Ordinary non-BDD pytest sentinel must remain excluded from BDD collection'
+        );
+
+        const targetNodeIds = collectedItems.slice(0, 3).map(i => i.nodeid);
+        const diagCol = vscode.languages.createDiagnosticCollection('release-accept-pt');
+        const configService = new ConfigurationService(diagCol, {
+            load: async () => ({ framework: 'pytest-bdd' } as any)
+        });
+        const store = new ExecutionResultStore();
+        const ptAdapter = new PytestBddExecutionAdapter({
+            extensionPath: repoRoot,
+            explicitInterpreter: localPytest.pythonExe,
+            isWorkspaceTrustedOverride: true
+        });
+        const cts = new vscode.CancellationTokenSource();
+
+        try {
+            const runId = 'accept-pytest-bdd-run';
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: 'pytest-bdd Acceptance',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: fixtureUri.toString(),
+                workspaceName: 'pytest_bdd_project',
+                capabilities: ptAdapter.capabilities,
+                totalSelected: targetNodeIds.length,
+                timestamp: Date.now()
+            });
+
+            const res = await ptAdapter.runTarget({
+                runId,
+                targetUri: vscode.Uri.file(collectedItems[0].featurePath || path.join(pytestFixtureDir, 'features')),
+                projectRootUri: fixtureUri,
+                workspaceFolder: { uri: fixtureUri, name: 'pytest_bdd_project', index: 0 },
+                configService,
+                token: cts.token,
+                targetNodeIds,
+                resolveScenario: () => undefined,
+                onOutput: text => store.applyEvent({ type: 'output_appended', runId, text }),
+                onEvent: ev => store.applyEvent(ev)
+            });
+            assert.ok(res.executionEventsEmitted > 0, 'Live pytest-bdd acceptance run must emit normalized events');
+
+            const finishedRun = store.getRun(runId)!;
+            assert.ok(finishedRun, 'Store must retain finished pytest-bdd acceptance run');
+            assert.ok(finishedRun.scenarios.length > 0, 'Finished pytest-bdd run must contain normalized scenarios');
+
+            const snapshot = buildInspectorSnapshot(store);
+            assert.strictEqual(snapshot.selectedRun?.framework, 'pytest-bdd');
+            const md = formatExecutionSummaryMarkdown(finishedRun);
+            const jsonExport = JSON.parse(formatExecutionReportJson(finishedRun));
+            const csvExport = formatExecutionReportCsv(finishedRun);
+            assert.ok(md.includes('pytest-bdd'), 'Markdown export must identify pytest-bdd');
+            assert.strictEqual(jsonExport.run.framework, 'pytest-bdd');
+            assert.ok(csvExport.split('\n').length >= 2, 'CSV export must contain header + scenario rows');
+        } finally {
+            cts.dispose();
+            ptAdapter.dispose();
+            store.dispose();
+            diagCol.dispose();
         }
     });
 });

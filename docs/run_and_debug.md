@@ -1,6 +1,8 @@
 # Run and Debug (Test Explorer)
 
-Gherkin PowerTools integrates directly with the native VS Code **Testing** sidebar to let you run and debug your Behave scenarios without ever touching the terminal.
+Gherkin PowerTools integrates directly with the native VS Code **Testing** sidebar to let you run and debug both **Python Behave** and **`pytest-bdd`** scenarios without leaving the editor.
+
+> For `pytest-bdd` installation, `@scenario`/`scenarios()` bindings, fixture scope, and serial-execution requirements, see the dedicated [Python `pytest-bdd` Guide](pytest_bdd.md).
 
 ---
 
@@ -40,7 +42,7 @@ You can run your tests at any level of granularity:
 
 Version 1.7.8 introduced the ability to run or debug specific data rows within a `Scenario Outline`. You will see "Run" and "Debug" icons directly in the editor's gutter for each row under the `Examples:` table. This allows you to isolate and test specific datasets without running the entire matrix.
 
-- **Exact Selection & Exclusions:** Test Explorer filters and exclusions (`request.exclude`) run only the non-excluded scenarios or example rows—never silently broadening to a parent feature or outline.
+- **Exact Selection & Exclusions:** Test Explorer filters and exclusions (`request.exclude`) run only the non-excluded scenarios or example rows, never silently broadening to a parent feature or outline.
 - **Single-Target Debugging:** Debugging supports a single feature, scenario, or example row at a time; multi-select or grouped `Examples:` table debug requests explain why they are unavailable rather than expanding to the full outline.
 - **Deleted & Stale Targets:** Reruns from Test Explorer, editor commands, or Execution Inspector history re-validate source files on disk and explain cleanly if a file was deleted or a scenario line moved instead of running the wrong scope.
 
@@ -92,7 +94,7 @@ As each step completes during a Test Explorer **Run**, Gherkin PowerTools displa
 - Passed step: `✓ 14ms`
 - Slow step (exceeding `gherkinPowerTools.execution.slowStepThresholdMs`, default `1000` ms): `✓ 1.85s 🐢`
 - Failed step: `✗ 310ms`
-- Skipped step: `○ skipped`
+- Skipped step: `– skipped`
 
 Badges automatically clear when you start a new run or edit the `.feature` file, and can be toggled with `gherkinPowerTools.execution.showStepDurations`.
 
@@ -166,11 +168,12 @@ You can also pass persistent arguments (like passing userdata to the environment
 ]
 ```
 
-### Edit Behave Arguments
-If you need to adjust Behave arguments on the fly (e.g., adding `--tags=@wip`), use the **Edit Behave Args** button in the Test Explorer toolbar.
-You can choose **Just for this session** (scoped strictly in memory to the current workspace folder and framework, snapshotted at launch, and cleared automatically if the folder is removed).
-You can also choose **Save to Workspace** (persists non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` and clears that folder's session override) or **Reset to Workspace Settings** when an override is active.
-Arguments containing secret-like values (such as `api_key=...`, `token=...`, or `password=...`) are kept in volatile session memory only and are never written to Workspace Settings.
+### Edit Test Arguments
+If you need to adjust Behave or `pytest-bdd` runner arguments on the fly (for example `--tags=@wip` for Behave or `-m smoke -v` for `pytest-bdd`), use the **Edit Test Arguments…** button in the Test Explorer toolbar (or **Edit Feature Test Arguments…** / **Edit Scenario Test Arguments…** from the Command Palette or Command Center).
+In a multi-root workspace with no unambiguous active editor, you are prompted to choose the target workspace folder first so arguments are never applied to the wrong project.
+You can choose **Just for this session** (scoped strictly in memory to the selected workspace folder and framework, snapshotted at launch, and cleared automatically if the folder is removed).
+You can also choose **Save to Workspace** (persists non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` and clears that folder's session override) or **Reset to Workspace Settings** when an override is active.
+Editing arguments never starts a test run automatically, and arguments containing secret-like values (such as `api_key=...`, `token=...`, or `password=...`) are kept in volatile session memory only and are never written to Workspace Settings.
 
 ### Process Execution & Argument Security
 - **Direct Executable + Argv (No Shell):** Test Explorer runs (`child_process.spawn` with `shell: false`), VS Code Task runs (`vscode.ProcessExecution`), and debug launches (`debugpy` `args` array) always pass executable and argument vectors directly without shell concatenation.
@@ -185,17 +188,30 @@ Arguments containing secret-like values (such as `api_key=...`, `token=...`, or 
 
 Gherkin PowerTools declares `"extensionKind": ["workspace"]` so VS Code runs the extension inside your
 WSL distro, Remote-SSH server, Dev Container, or GitHub Codespace.
-Behave processes, Python interpreter lookup, and filesystem reads execute in the remote host context, and
-`vscode-remote://` URIs (including spaces and authority names) are preserved across execution events,
-stack-trace links, and Test Explorer navigation.
+Behave and `pytest-bdd` processes, Python interpreter lookup, and filesystem reads execute in the remote host
+context, and `vscode-remote://` URIs (including spaces and authority names) are preserved across execution
+events, stack-trace links, and Test Explorer navigation.
 
-- **Remote interpreter paths:** Always configure `gherkinPowerTools.behave.localExecutable` or
-  `python.defaultInterpreterPath` using paths valid inside the remote host (never a local Windows drive
-  path such as `C:\...` on a Linux remote host; the extension rejects cross-OS path mismatches with an
-  actionable error instead of silently falling back).
+- **Remote interpreter paths:** Always configure `gherkinPowerTools.behave.localExecutable`,
+  `gherkinPowerTools.pytest.pythonInterpreter`, or `python.defaultInterpreterPath` using paths valid inside
+  the remote host (never a local Windows drive path such as `C:\...` on a Linux remote host; the extension
+  rejects cross-OS path mismatches with an actionable error instead of silently falling back).
 - **Virtual workspaces (`vscode-vfs://`) & VS Code for the Web (`vscode.dev` / `github.dev`):**
-  Behave execution and debugging require a local or remote OS Extension Host and are blocked cleanly with
-  an explanatory message on virtual workspaces. See [Compatibility](compatibility.md) for the full matrix.
+  Behave and `pytest-bdd` collection, execution, and debugging require a local or remote OS Extension Host
+  and are blocked cleanly with an explanatory message on virtual workspaces. See
+  [Compatibility](compatibility.md) for the full matrix.
+
+---
+
+### `pytest-bdd` Collection, Exact Execution & Serial Mode
+
+For workspace folders owned by `pytest-bdd`:
+- **Trusted Collection (`Refresh`):** Click **Refresh** in the Testing sidebar to run `python -m pytest --collect-only` via the bundled `assets/vscode_pytest_bdd_collector.py` plugin. Tree nodes surface explicit `collected`, `static_uncollected`, `unbound`, `collection_error`, and `ambiguous` states. Ordinary non-BDD pytest unit tests are excluded from the Gherkin tree and never executed.
+- **Exact `nodeid` Selection & Recollection:** Running or debugging a feature, scenario, or individual `Examples:` row passes only verified BDD `nodeid`s after `--` to `python -m pytest` (`shell: false`, zero config file mutation). Stale edits trigger scoped recollection automatically before Run or Rerun; unresolved or unbound targets are refused rather than broadened.
+- **Serial Execution Only:** Active `pytest-xdist` (`-n`, `--dist`, `--tx`, `--forked`) and retry/repeat flags (`--reruns`, `--count`, `--force-flaky`) in `addopts`, `PYTEST_ADDOPTS`, or `gherkinPowerTools.pytest.additionalArguments` are explicitly rejected with actionable guidance.
+- **Debugging (`debugpy`):** Launches `module: "pytest"` with exact collected `nodeid`s and the selected Python interpreter via `ms-python.debugpy` (or `ms-python.python`) in a distinct debug lifecycle (`mode: "debug"`), preserving prior Run history.
+- **Structured Outcomes & Reports:** The bundled `assets/vscode_pytest_bdd_reporter.py` plugin streams bounded NDJSON events to the Execution Inspector, distinguishing `setup`/`teardown`/`collection`/`scenario_body` failures from `step` failures and preserving `xfail`/`xpass` and timing provenance.
+  Sensitive `Examples:` columns and output secrets are redacted, and reports export to sanitized Markdown, JSON, and CSV.
 
 ---
 
@@ -212,7 +228,7 @@ stack-trace links, and Test Explorer navigation.
 
 ## Gherkin Execution Inspector
 
-> *Execution Intelligence — Don't just run your tests. Understand them.*
+> *Execution Intelligence: Don't just run your tests. Understand them.*
 
 Gherkin Execution Inspector complements the native VS Code **Testing** view and the **Gherkin Health Dashboard** with a dedicated real-time execution analytics workspace directly inside Visual Studio Code. It never launches duplicate test processes: every run and debug session started from the native Test Explorer streams normalized events into a single shared in-memory `ExecutionResultStore`.
 
@@ -229,11 +245,15 @@ Gherkin Execution Inspector complements the native VS Code **Testing** view and 
 | **Failure Analysis & Clustered Stack Traces** | ![Execution Inspector Failure Analysis and Step Trail](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-failures.png) |
 | **Narrow Split Editor Layout (`540px`)** | ![Execution Inspector responsive narrow split-editor layout](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-narrow.png) |
 | **Overview (Dark Theme)** | ![Execution Inspector Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-overview-dark.png) |
+| **`pytest-bdd` Overview (Light Theme)** | ![Execution Inspector pytest-bdd Overview in VS Code Light theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-pytest-bdd-light.png) |
+| **`pytest-bdd` Overview (Dark Theme)** | ![Execution Inspector pytest-bdd Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-pytest-bdd-dark.png) |
 
 ```mermaid
 flowchart LR
     TE["Native VS Code Testing View\n(GherkinTestController)"] -->|"Behave Run / Debug"| AD["BehaveEventNormalizer\n(assets/vscode_behave_formatter.py)"]
+    TE -->|"pytest-bdd Run / Debug"| PAD["PytestBddEventNormalizer\n(assets/vscode_pytest_bdd_reporter.py)"]
     AD -->|"NormalizedExecutionEvent"| ST["ExecutionResultStore\n(Active + latest 5 runs)"]
+    PAD -->|"NormalizedExecutionEvent"| ST
     ST --> SB["Gherkin Execution Sidebar\n(3 Native TreeViews)"]
     ST --> WV["Gherkin Execution Inspector\n(Overview · Timeline · Failures)"]
     SC["SymbolCache"] -.->|"Fallback step lookup"| WV
@@ -318,9 +338,11 @@ Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `So
 
 ### Framework Compatibility, Privacy & Known Limitations
 
-- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
-- **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables. Output buffers are size-bounded in memory and never persisted to disk.
-- **Known Limitations (v1.8.9):**
+- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models, powering both built-in **Python Behave** and **`pytest-bdd`** adapters and ready for future frameworks (such as `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
+- **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables.
+  Output buffers are size-bounded in memory and never persisted to disk.
+  Exported Markdown summaries (**Copy Summary**) automatically redact known secret patterns (PEM keys, auth/cookie headers, JWTs, API tokens, credentialed URLs, and home paths) and escape Markdown/HTML characters; pattern-based redaction is best-effort, so review summaries before posting to public channels.
+- **Known Limitations:**
   - Execution history is retained in memory for the current VS Code session (latest 5 completed runs plus any active runs).
   - Behave hook durations (`before_scenario`, `after_step`, etc.) and step-scoped stdout capture are not emitted by the default Behave formatter and are omitted rather than fabricated.
   - Structured Expected vs Actual panels appear only when an unambiguous assertion format is reported; otherwise the original error message is displayed verbatim.

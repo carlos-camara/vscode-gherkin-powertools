@@ -13,6 +13,7 @@ import { calculateHealthMetrics } from '../statistics';
 import type { ProjectHealthMetrics } from '../healthMetricsTypes';
 import { GherkinFormattingEditProvider } from '../formatter';
 import { ConfigurationService, ConfigurationLoader, ProjectConfiguration } from '../configuration';
+import { createStaticPytestBddRoutingProvider } from '../frameworks/pytestBddWorkspaceAnalytics';
 import { resolveNodeProjectConfig } from '../projectConfigResolution';
 import { SuppressionEngine } from '../suppressions';
 import {
@@ -34,6 +35,7 @@ import {
     validateOutputFilePath,
     writeFileAtomically
 } from './security';
+import { writeAllToStream, writeAllToStreamBestEffort } from './io';
 import pkg from '../../package.json';
 
 class NodeConfigurationLoader implements ConfigurationLoader {
@@ -43,7 +45,12 @@ class NodeConfigurationLoader implements ConfigurationLoader {
     }
 }
 
-const CLI_VERSION: string = (pkg as { version?: string }).version || '1.8.9';
+const CLI_VERSION: string = (pkg as { version?: string }).version || '1.9.0';
+
+let pendingCommanderOut = '';
+let pendingCommanderErr = '';
+let desiredExitCode = 0;
+let stdoutStreamError: Error | undefined;
 
 const program = new Command();
 
@@ -52,14 +59,27 @@ program
     .description('Gherkin PowerTools CLI — AST Formatter, BDD Anti-pattern Analyzer & SARIF Reporter')
     .version(CLI_VERSION)
     .configureOutput({
-        writeErr: (str: string) => process.stderr.write(sanitizeCliText(str, true))
+        writeOut: (str: string) => {
+            pendingCommanderOut += str;
+        },
+        writeErr: (str: string) => {
+            pendingCommanderErr += sanitizeCliText(str, true);
+        }
     })
     .exitOverride();
 
-function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): void {
+async function writeStdoutLine(text: string): Promise<void> {
+    await writeAllToStream(process.stdout, `${text}\n`);
+}
+
+async function writeStderrLine(text: string): Promise<void> {
+    await writeAllToStreamBestEffort(process.stderr, `${text}\n`);
+}
+
+async function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): Promise<void> {
     const status = configService.getLoadStatus(vscode.Uri.file(workspaceRoot));
     if (status.category !== 'ok' && status.category !== 'not_found') {
-        console.error(`[Warning] Project configuration (${status.category}): ${sanitizeCliText(status.message || status.code || 'using defaults')}`);
+        await writeStderrLine(`[Warning] Project configuration (${status.category}): ${sanitizeCliText(status.message || status.code || 'using defaults')}`);
     }
 }
 
@@ -123,19 +143,31 @@ function sanitizeMetricsForReport(metrics: ProjectHealthMetrics, workspaceRoot: 
                 step: sanitizeStepNodeForReport(a.step, workspaceRoot),
                 matchingDefs: a.matchingDefs.map(def => sanitizeStepDefNodeForReport(def, workspaceRoot))
             }))
-        }
+        },
+        ...(metrics.frameworkSummary
+            ? {
+                  frameworkSummary: {
+                      ...metrics.frameworkSummary,
+                      uncertainties: metrics.frameworkSummary.uncertainties.map(u => ({
+                          ...u,
+                          uri: toSafeReportArtifactPath(u.uri, workspaceRoot),
+                          message: sanitizeCliText(u.message)
+                      }))
+                  }
+              }
+            : {})
     };
 }
 
 async function initializeEngines(silent: boolean = false) {
     if (!silent) {
-        console.error('[Info] Initializing Workspace Engine...');
+        await writeStderrLine('[Info] Initializing Workspace Engine...');
     }
     const diagCollection = vscode.languages.createDiagnosticCollection('gherkin-pt');
     const configLoader = new NodeConfigurationLoader();
     const configService = new ConfigurationService(diagCollection, configLoader);
     await configService.initialize();
-    warnCliConfigStatus(configService, process.cwd());
+    await warnCliConfigStatus(configService, process.cwd());
 
     discoveryService.configService = configService;
     featureDiscoveryService.configService = configService;
@@ -143,15 +175,19 @@ async function initializeEngines(silent: boolean = false) {
     const symbolCache = new SymbolCache();
     const tagCache = new FeatureCache();
     const graph = new WorkspaceGraph(symbolCache);
+    // Pure static, zero-execution pytest-bdd ownership/binding/visibility analyzer
+    const pytestBddEditor = createStaticPytestBddRoutingProvider({
+        workspaceRootFsPath: process.cwd(),
+        getConfiguredFramework: fsPath => configService.getEffectivePytestConfig(vscode.Uri.file(fsPath)).configuredFramework
+    });
 
     await graph.initialize();
-    return { graph, symbolCache, tagCache, configService };
+    return { graph, symbolCache, tagCache, configService, pytestBddEditor };
 }
 
-function handleCliError(prefix: string, err: unknown): never {
-    console.error(formatCliError(prefix, err));
-    const exitCode = err instanceof CliValidationError ? err.exitCode : 1;
-    process.exit(exitCode);
+async function handleCliError(prefix: string, err: unknown): Promise<void> {
+    await writeStderrLine(formatCliError(prefix, err));
+    desiredExitCode = err instanceof CliValidationError ? err.exitCode : 1;
 }
 
 program.command('analyze')
@@ -174,10 +210,10 @@ program.command('analyze')
 
             const silent = format === 'json' || format === 'sarif' || Boolean(outputPath);
 
-            const { graph, symbolCache, configService } = await initializeEngines(silent);
+            const { graph, symbolCache, configService, pytestBddEditor } = await initializeEngines(silent);
             const config = configService.getConfiguration(vscode.Uri.file(workspaceRoot));
 
-            const metrics = await calculateHealthMetrics(graph, symbolCache);
+            const metrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
             const engine = new AntiPatternEngine();
             let antiPatterns = engine.generateAntiPatterns(graph, metrics, { rules: config.rules });
 
@@ -221,11 +257,11 @@ program.command('analyze')
             if (outputPath) {
                 writeFileAtomically(outputPath, `${renderedOutput}\n`);
             } else {
-                console.log(renderedOutput);
+                await writeStdoutLine(renderedOutput);
             }
-            process.exit(shouldFail ? 1 : 0);
+            desiredExitCode = shouldFail ? 1 : 0;
         } catch (e: unknown) {
-            handleCliError('Analysis failed', e);
+            await handleCliError('Analysis failed', e);
         }
     });
 
@@ -242,14 +278,28 @@ program.command('stats')
                 ? validateOutputFilePath(options.output, workspaceRoot, { force: Boolean(options.force) })
                 : undefined;
 
-            const { graph, symbolCache } = await initializeEngines(Boolean(options.json) || Boolean(outputPath));
-            const rawMetrics = await calculateHealthMetrics(graph, symbolCache);
+            const { graph, symbolCache, pytestBddEditor } = await initializeEngines(Boolean(options.json) || Boolean(outputPath));
+            const rawMetrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
             const metrics = sanitizeMetricsForReport(rawMetrics, workspaceRoot);
 
             let renderedOutput: string;
             if (options.json) {
                 renderedOutput = JSON.stringify(metrics, null, 2);
             } else {
+                const fwLines: string[] = [];
+                if (metrics.frameworkSummary) {
+                    const fwLabel =
+                        metrics.frameworkSummary.frameworksDetected.length > 0
+                            ? metrics.frameworkSummary.frameworksDetected.join(', ')
+                            : 'none';
+                    fwLines.push(`Frameworks:     ${fwLabel}`);
+                    fwLines.push(
+                        `Completeness:   ${metrics.frameworkSummary.staticCompleteness}` +
+                            (metrics.frameworkSummary.uncertainties.length > 0
+                                ? ` (${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s))`
+                                : '')
+                    );
+                }
                 renderedOutput = [
                     '\n--- Gherkin Project Stats ---',
                     `Files:          ${metrics.totalFiles}`,
@@ -258,6 +308,7 @@ program.command('stats')
                     `Steps:          ${metrics.totalSteps}`,
                     `Tags:           ${metrics.totalTags}`,
                     `Avg Scenario:   ${metrics.averageScenarioLength.toFixed(1)} steps`,
+                    ...fwLines,
                     '',
                     '--- Health Scores ---',
                     `Overall Health: ${metrics.scores.health}/100`,
@@ -269,17 +320,18 @@ program.command('stats')
             if (outputPath) {
                 writeFileAtomically(outputPath, `${renderedOutput}\n`);
             } else {
-                console.log(renderedOutput);
+                await writeStdoutLine(renderedOutput);
             }
+            desiredExitCode = 0;
         } catch (e: unknown) {
-            handleCliError('Stats generation failed', e);
+            await handleCliError('Stats generation failed', e);
         }
     });
 
 program.command('format')
     .description('Format feature files')
     .argument('[files...]', 'Specific files to format. If empty, formats all features in workspace.')
-    .option('--check', 'Only check if files are formatted, do not write changes (returns exit code 1 if unformatted)')
+    .option('--check', 'Only check if files are formatted, do not write changes (returns exit code 1 if any file needs formatting or cannot be verified)')
     .action(async (files: string[], options) => {
         try {
             const workspaceRoot = process.cwd();
@@ -296,11 +348,11 @@ program.command('format')
             const configLoader = new NodeConfigurationLoader();
             const configService = new ConfigurationService(diagCollection, configLoader);
             await configService.initialize();
-            warnCliConfigStatus(configService, workspaceRoot);
+            await warnCliConfigStatus(configService, workspaceRoot);
             const formatter = new GherkinFormattingEditProvider(configService);
 
             if (files.length === 0) {
-                console.log('[Info] Searching for feature files...');
+                await writeStdoutLine('[Info] Searching for feature files...');
                 featureDiscoveryService.configService = configService;
                 const discovered = await featureDiscoveryService.getFeatureFiles();
                 targetFiles = discovered.filter(uri => {
@@ -313,55 +365,159 @@ program.command('format')
                 });
             }
 
-            console.log(`[Info] Formatting ${targetFiles.length} file(s)...`);
+            await writeStdoutLine(`[Info] Formatting ${targetFiles.length} file(s)...`);
 
+            let verifiedCount = 0;
             let unformattedCount = 0;
+            let formattedCount = 0;
+            let skippedCount = 0;
+            let failedCount = 0;
             const tokenSource = new vscode.CancellationTokenSource();
 
             for (const uri of targetFiles) {
+                const relPath = toSafeReportArtifactPath(uri.fsPath, workspaceRoot);
                 const doc = await vscode.workspace.openTextDocument(uri);
-                const edits = await formatter.provideDocumentFormattingEdits(doc as any, {} as any, tokenSource.token);
+                const result = await formatter.formatDocumentWithResult(doc as any, {} as any, tokenSource.token);
 
-                if (edits && edits.length > 0) {
-                    if (checkOnly) {
-                        console.log(`[Check] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)} needs formatting.`);
-                        unformattedCount++;
-                    } else {
-                        const newText = edits[0].newText;
-                        writeFileAtomically(uri.fsPath, newText);
-                        console.log(`[Formatted] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)}`);
+                switch (result.status) {
+                    case 'unchanged':
+                        verifiedCount++;
+                        break;
+                    case 'changed':
+                        if (checkOnly) {
+                            await writeStdoutLine(`[Check] ${relPath} needs formatting.`);
+                            unformattedCount++;
+                        } else if (result.edits.length > 0) {
+                            const newText = result.edits[0].newText;
+                            let preservedMode = 0o644;
+                            try {
+                                const existingStat = fs.lstatSync(uri.fsPath);
+                                if (typeof existingStat.mode === 'number' && (existingStat.mode & 0o777) !== 0) {
+                                    preservedMode = existingStat.mode & 0o777;
+                                }
+                            } catch {
+                                preservedMode = 0o644;
+                            }
+                            writeFileAtomically(uri.fsPath, newText, fs, preservedMode);
+                            await writeStdoutLine(`[Formatted] ${relPath}`);
+                            formattedCount++;
+                        }
+                        break;
+                    case 'disabled':
+                        skippedCount++;
+                        await writeStderrLine(`[Skipped] ${relPath}: ${sanitizeCliText(result.reason || 'Formatter is disabled by configuration.')}`);
+                        break;
+                    case 'parse_error':
+                    case 'semantic_rejected':
+                    case 'cancelled': {
+                        failedCount++;
+                        const fallbackReason =
+                            result.status === 'parse_error'
+                                ? 'Failed to parse Gherkin syntax.'
+                                : result.status === 'semantic_rejected'
+                                    ? 'Semantic verification rejected formatting changes.'
+                                    : 'Formatting was cancelled.';
+                        await writeStderrLine(`[Error] ${relPath}: ${sanitizeCliText(result.reason || fallbackReason)}`);
+                        break;
                     }
                 }
             }
 
             if (checkOnly) {
-                if (unformattedCount > 0) {
-                    console.error(`\n[Error] ${unformattedCount} file(s) are not formatted properly.`);
-                    process.exit(1);
+                if (unformattedCount > 0 || failedCount > 0) {
+                    await writeStderrLine(
+                        `\n[Error] Format check failed: ${verifiedCount} verified, ${unformattedCount} unformatted, ${skippedCount} skipped, ${failedCount} failed.`
+                    );
+                    desiredExitCode = 1;
+                } else if (skippedCount > 0) {
+                    await writeStderrLine(
+                        `\n[Warning] Format check completed with skipped files: ${verifiedCount} verified, 0 unformatted, ${skippedCount} skipped, 0 failed (skipped files were not verified).`
+                    );
+                    desiredExitCode = 0;
                 } else {
-                    console.log('\n[Ok] All files are properly formatted.');
+                    await writeStdoutLine(
+                        `\n[Ok] All files are properly formatted. (${verifiedCount} verified, 0 skipped, 0 failed)`
+                    );
+                    desiredExitCode = 0;
                 }
+            } else if (failedCount > 0) {
+                await writeStderrLine(
+                    `\n[Error] Formatting finished with errors: ${formattedCount} formatted, ${verifiedCount} unchanged, ${skippedCount} skipped, ${failedCount} failed.`
+                );
+                desiredExitCode = 1;
+            } else if (skippedCount > 0) {
+                await writeStderrLine(
+                    `\n[Warning] Formatting completed with skipped files: ${formattedCount} formatted, ${verifiedCount} unchanged, ${skippedCount} skipped, 0 failed.`
+                );
+                desiredExitCode = 0;
             } else {
-                console.log('\n[Ok] Formatting complete.');
+                await writeStdoutLine(
+                    `\n[Ok] Formatting complete. (${formattedCount} formatted, ${verifiedCount} unchanged, 0 skipped, 0 failed)`
+                );
+                desiredExitCode = 0;
             }
         } catch (e: unknown) {
-            handleCliError('Format failed', e);
+            await handleCliError('Format failed', e);
         }
     });
 
-try {
-    program.parse(process.argv);
-} catch (err: unknown) {
-    const cmdErr = err as { code?: string; exitCode?: number };
-    if (
-        cmdErr?.exitCode === 0 ||
-        cmdErr?.code === 'commander.helpDisplayed' ||
-        cmdErr?.code === 'commander.version'
-    ) {
-        process.exit(0);
+async function flushCommanderOutput(): Promise<void> {
+    const outText = pendingCommanderOut;
+    const errText = pendingCommanderErr;
+    pendingCommanderOut = '';
+    pendingCommanderErr = '';
+    if (errText) {
+        await writeAllToStreamBestEffort(process.stderr, errText);
     }
-    if (typeof cmdErr?.code === 'string' && cmdErr.code.startsWith('commander.')) {
-        process.exit(2);
+    if (outText) {
+        await writeAllToStream(process.stdout, outText);
     }
-    handleCliError('CLI execution failed', err);
 }
+
+async function main(): Promise<void> {
+    const onStdoutError = (err: Error) => {
+        if (!stdoutStreamError) {
+            stdoutStreamError = err;
+        }
+    };
+    const onStderrError = () => {
+        // Ignore broken stderr pipe so primary exit status is preserved
+    };
+    process.stdout.on('error', onStdoutError);
+    process.stderr.on('error', onStderrError);
+
+    try {
+        await program.parseAsync(process.argv);
+        await flushCommanderOutput();
+    } catch (err: unknown) {
+        const cmdErr = err as { code?: string; exitCode?: number };
+        if (
+            cmdErr?.exitCode === 0 ||
+            cmdErr?.code === 'commander.helpDisplayed' ||
+            cmdErr?.code === 'commander.version'
+        ) {
+            try {
+                await flushCommanderOutput();
+                desiredExitCode = 0;
+            } catch (flushErr: unknown) {
+                await handleCliError('CLI output failed', flushErr);
+            }
+        } else if (typeof cmdErr?.code === 'string' && cmdErr.code.startsWith('commander.')) {
+            if (pendingCommanderErr) {
+                await writeAllToStreamBestEffort(process.stderr, pendingCommanderErr);
+                pendingCommanderErr = '';
+            }
+            desiredExitCode = 2;
+        } else {
+            await handleCliError('CLI execution failed', err);
+        }
+    } finally {
+        if (stdoutStreamError && desiredExitCode === 0) {
+            await writeStderrLine(formatCliError('Output stream failed', stdoutStreamError));
+            desiredExitCode = 1;
+        }
+        process.exitCode = desiredExitCode;
+    }
+}
+
+void main();

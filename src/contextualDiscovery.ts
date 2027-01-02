@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
+import { GherkinPowerToolsCommands } from './commands';
 import { WorkspaceGraph } from './graph';
+import { logger } from './logger';
 
 export class ContextualFeatureDiscoveryService implements vscode.Disposable {
     private context: vscode.ExtensionContext;
@@ -66,10 +68,22 @@ export class ContextualFeatureDiscoveryService implements vscode.Disposable {
         }
 
         if (selection === tryIt) {
-            if (args) {
-                vscode.commands.executeCommand(commandId, ...args);
-            } else {
-                vscode.commands.executeCommand(commandId);
+            try {
+                if (args) {
+                    await vscode.commands.executeCommand(commandId, ...args);
+                } else {
+                    await vscode.commands.executeCommand(commandId);
+                }
+            } catch (err) {
+                const detail = err instanceof Error ? err.message : String(err);
+                logger.warn(
+                    `ContextualFeatureDiscoveryService: failed to execute command "${commandId}": ${detail}`
+                );
+                if (!this.disposeCts.token.isCancellationRequested) {
+                    void vscode.window.showWarningMessage(
+                        `Could not open "${actionTitle}": ${detail}`
+                    );
+                }
             }
         } else if (selection === dontShowAgain) {
             await this.context.globalState.update(`discovery.${ruleId}.dismissed`, true);
@@ -125,11 +139,11 @@ export class ContextualFeatureDiscoveryService implements vscode.Disposable {
         );
 
         if (undefinedSteps.length >= 2) {
-            this.showRecommendation(
+            void this.showRecommendation(
                 ruleId,
                 "Tip: You can automatically generate Python step definitions using Quick Fix (Code Actions) or from the Command Palette.",
                 "Generate Step",
-                "gherkinPowerTools.createStepDefinition"
+                GherkinPowerToolsCommands.createStepDefinition.id
             );
         }
     }
@@ -142,11 +156,11 @@ export class ContextualFeatureDiscoveryService implements vscode.Disposable {
         const features = nodes.filter(n => n.type === 'Feature');
 
         if (features.length >= 5) {
-            this.showRecommendation(
+            void this.showRecommendation(
                 ruleId,
                 "Tip: View metrics and unused steps for your project in the Gherkin PowerTools Dashboard.",
                 "Open Dashboard",
-                "gherkinPowerTools.showDashboard"
+                GherkinPowerToolsCommands.showGherkinHealth.id
             );
         }
     }
@@ -156,11 +170,11 @@ export class ContextualFeatureDiscoveryService implements vscode.Disposable {
         if (this.hasBeenShown(ruleId)) { return; }
 
         // Trigger on first open of a Gherkin file if they haven't seen it
-        this.showRecommendation(
+        void this.showRecommendation(
             ruleId,
             "Tip: Access all Gherkin PowerTools features quickly from the Command Center.",
             "Open Command Center",
-            "gherkinPowerTools.commandCenter"
+            GherkinPowerToolsCommands.commandCenter.id
         );
     }
 }

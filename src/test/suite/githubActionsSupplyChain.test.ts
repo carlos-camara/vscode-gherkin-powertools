@@ -26,7 +26,7 @@ const repoRoot = path.resolve(__dirname, '..', '..', '..');
 const workflowPolicy = require(path.join(repoRoot, 'scripts', 'test-workflow-policy.js')) as WorkflowPolicyModule;
 
 const PINNED_CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1';
-const PINNED_NODE = 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020';
+const PINNED_NODE = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce';
 const PINNED_CACHE = 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9';
 const PINNED_UPLOAD = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
 const PINNED_DOWNLOAD = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
@@ -60,6 +60,7 @@ suite('GitHub Actions Permissions & Supply-Chain Hardening Test Suite', () => {
         assert.ok(files.includes('.github/workflows/lint.yml'), 'lint.yml must be audited');
         assert.ok(files.includes('.github/workflows/labeler.yml'), 'labeler.yml must be audited');
         assert.ok(files.includes('.github/workflows/docs.yml'), 'docs.yml must be audited');
+        assert.ok(files.includes('.github/workflows/badges.yml'), 'badges.yml must be audited');
         assert.ok(files.includes('.github/actions/setup-build/action.yml'), 'setup-build composite action must be audited');
 
         const result = await workflowPolicy.auditWorkflowDirectory(repoRoot);
@@ -68,7 +69,7 @@ suite('GitHub Actions Permissions & Supply-Chain Hardening Test Suite', () => {
             true,
             `Repository workflows failed policy audit: ${result.violations.map((v) => `[${v.file}:${v.rule}] ${v.message}`).join('; ')}`
         );
-        assert.strictEqual(result.filesChecked, 8);
+        assert.strictEqual(result.filesChecked, 9);
         assert.strictEqual(result.violations.length, 0);
     });
 
@@ -315,11 +316,16 @@ runs:
       with:
         node-version: '22'
         cache: 'npm'
+    - name: Setup Node Clean Without Explicit Disable
+      if: inputs.use-cache != 'true'
+      uses: ${PINNED_NODE}
+      with:
+        node-version: '22'
 `;
         const compositeViolations = workflowPolicy
             .auditWorkflowContent('.github/actions/setup-build/action.yml', ungatedComposite)
             .filter((v) => v.rule === 'cache-poisoning');
-        assert.strictEqual(compositeViolations.length, 2, 'must require use-cache input and conditional cache gating in setup-build');
+        assert.strictEqual(compositeViolations.length, 3, 'must require use-cache input, conditional cache gating, and package-manager-cache: false in setup-build');
     });
 
     test('Action pinning & least-privilege permissions: rejects mutable tags, unpinned docker refs, missing/write top-level perms, and write-all', () => {
@@ -396,5 +402,167 @@ jobs:
         const healthyResult = await workflowPolicy.auditWorkflowDirectory(repoRoot);
         assert.strictEqual(healthyResult.passed, true);
         assert.strictEqual(healthyResult.violations.length, 0);
+    });
+
+    test('Release Python BDD matrix hardening: rejects setup-python cache, privileged matrix job, and pip install in publish', () => {
+        const PINNED_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0';
+        const unsafePythonRelease = `---
+name: Unsafe Python Release
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  build-and-validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: ${PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Validate
+        run: |
+          npm run verify:vsix -- pkg.vsix
+          node scripts/verify-release-candidate.js
+  python-bdd-matrix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: ${PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Cached Python
+        uses: ${PINNED_PYTHON}
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+  publish:
+    needs:
+      - build-and-validate
+      - python-bdd-matrix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Unsafe Pip In Publish
+        run: python -m pip install behave==1.3.3
+      - name: Verify
+        env:
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/verify-publish-artifact.js
+      - name: Release
+        if: \${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+        run: gh release upload v1.9.0 pkg.vsix
+`;
+        const violations = workflowPolicy.auditWorkflowContent('.github/workflows/release.yml', unsafePythonRelease);
+        assert.ok(
+            violations.some((v) => v.rule === 'cache-poisoning' && v.message.includes('setup-python')),
+            `Expected setup-python cache-poisoning violation, got: ${JSON.stringify(violations)}`
+        );
+        assert.ok(
+            violations.some((v) => v.rule === 'release-isolation' && v.message.includes("Non-publish release job 'python-bdd-matrix'")),
+            `Expected non-publish release job isolation violation, got: ${JSON.stringify(violations)}`
+        );
+        assert.ok(
+            violations.some((v) => v.rule === 'release-isolation' && v.message.includes('pip install')),
+            `Expected pip install in publish violation, got: ${JSON.stringify(violations)}`
+        );
+    });
+
+    test('verify-publish-artifact.js validates provenance against shell/traversal injection and fails closed on transient download errors', () => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const publishVerifier = require('../../../scripts/verify-publish-artifact.js');
+        const crypto = require('crypto');
+        const os = require('os');
+
+        // 1. Reject shell metacharacters and path traversal in provenance.tag / vsixName
+        assert.throws(
+            () =>
+                publishVerifier.validateProvenancePayload({
+                    tag: 'v1.9.0"; curl evil.example #',
+                    vsixName: 'gherkin-powertools-1.9.0.vsix',
+                    commit: 'a'.repeat(40),
+                    sha256: 'b'.repeat(64)
+                }),
+            /Invalid provenance\.tag/
+        );
+        assert.throws(
+            () =>
+                publishVerifier.validateProvenancePayload({
+                    tag: 'v1.9.0',
+                    vsixName: '../escape.vsix',
+                    commit: 'a'.repeat(40),
+                    sha256: 'b'.repeat(64)
+                }),
+            /Invalid provenance\.vsixName/
+        );
+
+        // 2. Fail closed when gh release download throws a transient error instead of bypassing clobber protection
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-publish-sec-'));
+        try {
+            const vsixName = 'gherkin-powertools-1.9.0.vsix';
+            const content = Buffer.from('vsix-bytes-for-test');
+            const sha256 = crypto.createHash('sha256').update(content).digest('hex');
+            const commit = '1'.repeat(40);
+            fs.writeFileSync(path.join(tmpDir, vsixName), content);
+            fs.writeFileSync(
+                path.join(tmpDir, 'provenance.json'),
+                JSON.stringify({ tag: 'v1.9.0', vsixName, commit, sha256 }),
+                'utf8'
+            );
+
+            assert.throws(
+                () =>
+                    publishVerifier.verifyPublishArtifact({
+                        workspaceRoot: tmpDir,
+                        env: { GITHUB_SHA: commit, GH_TOKEN: 'dummy-token' },
+                        execFileSyncFn: (_cmd: string, args: string[]) => {
+                            if (args[1] === 'view') {
+                                return JSON.stringify({ assets: [{ name: vsixName }] });
+                            }
+                            throw Object.assign(new Error('HTTP 502 Bad Gateway'), { stderr: 'HTTP 502 Bad Gateway' });
+                        }
+                    }),
+                /502 Bad Gateway/
+            );
+            assert.strictEqual(
+                fs.existsSync(path.join(tmpDir, 'skip_upload.marker')),
+                false,
+                'Transient download failure must never write skip_upload.marker'
+            );
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+
+        // 3. Workflow policy detects direct ${{ inputs.* }} interpolation inside run: scripts
+        const unsafeInputWorkflow = `
+name: Unsafe Inputs
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run
+        run: echo "\${{ inputs.note }}"
+`;
+        const inputViolations = workflowPolicy.auditWorkflowContent('.github/workflows/ci.yml', unsafeInputWorkflow);
+        assert.ok(
+            inputViolations.some((v) => v.rule === 'script-injection'),
+            `Expected script-injection violation for direct inputs.* interpolation, got: ${JSON.stringify(inputViolations)}`
+        );
     });
 });

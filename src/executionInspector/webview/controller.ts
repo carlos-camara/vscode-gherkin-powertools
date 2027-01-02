@@ -9,15 +9,19 @@ import {
     computeRunComparisonDelta,
     createDefaultInspectorUiState,
     formatActionableErrorMessage,
+    formatExecutionReportCsv,
+    formatExecutionReportJson,
     formatExecutionSummaryMarkdown,
     isFailureStatus,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
+    redactSensitiveFailureText,
     resolveBaselineRun,
     stripAnsi
 } from '../models';
 import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
+import { logger } from '../../logger';
 import { generateWebviewNonce, isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
 import { getUriBaseName, isAllowedRunSourceUri, probeNavigationTarget } from '../../utils/sourceNavigation';
@@ -35,7 +39,16 @@ import {
     INSPECTOR_PROTOCOL_VERSION,
     validateInspectorMessage
 } from './messageValidation';
-import { buildInspectorSnapshot, resolveSelectionForRun } from './viewModels';
+import {
+    SourceFileLiveProbe,
+    assessSingleScenarioSourceFreshness,
+    buildInspectorSnapshot,
+    buildRedactedRunOutput,
+    buildScenarioDetailView,
+    probeRunSourceFilesAsync,
+    resolveSelectionForRun,
+    resolveWorkspaceRootForRun
+} from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
 import {
     buildPersistedInspectorViewState,
@@ -73,6 +86,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private disposed = false;
 
     private updateVersion = 0;
+    private snapshotRevision = 0;
     private dirtyData = false;
     private dirtySelection = false;
     private deliveryDesynced = false;
@@ -82,12 +96,18 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private lastSyncedCompareRunId: string | undefined;
     private pendingOutputPatch: PendingOutputPatch | undefined;
     private suppressSelectionPush = false;
+    private cachedSourceProbesRunId: string | undefined;
+    private cachedSourceProbes = new Map<string, SourceFileLiveProbe>();
+    private cachedSourceProbesAt = 0;
+    private sourceProbeRefreshInFlight = false;
 
     private readonly metrics: InspectorUpdateMetrics = {
         fullSnapshotsSent: 0,
         incrementalPatchesSent: 0,
         selectionPatchesSent: 0,
         outputPatchesSent: 0,
+        detailPatchesSent: 0,
+        staleDetailRequestsIgnored: 0,
         skippedWhileHidden: 0,
         droppedDeliveries: 0,
         coalescedEvents: 0,
@@ -101,7 +121,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         private readonly runner: ExecutionTargetRunner,
         throttleMs: number = 100,
         private readonly sidebarVisibility?: ExecutionSidebarVisibilitySource,
-        private readonly workspaceState?: vscode.Memento
+        private readonly workspaceState?: vscode.Memento,
+        private readonly writeClipboard: (text: string) => Promise<void> = (text) => Promise.resolve(vscode.env.clipboard.writeText(text))
     ) {
         this.throttleMs = throttleMs;
         this.restorePersistedViewState();
@@ -227,7 +248,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         try {
             const nonce = generateWebviewNonce();
             const cspSource = panel.webview.cspSource || '';
-            const initialSnapshot = this.buildSnapshotForPanel();
+            const initialRevision = ++this.snapshotRevision;
+            const initialSnapshot = this.buildSnapshotForPanel(initialRevision);
             this.updateVersion = 1;
             this.dirtyData = false;
             this.dirtySelection = false;
@@ -284,6 +306,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
         hasPendingOutputPatch: boolean;
         hasCompareRunId: boolean;
         hasDismissedRunId: boolean;
+        cachedSourceProbes: number;
         disposed: boolean;
     }> {
         return Object.freeze({
@@ -294,6 +317,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             hasPendingOutputPatch: this.pendingOutputPatch !== undefined,
             hasCompareRunId: this.compareRunId !== undefined,
             hasDismissedRunId: this.dismissedRunId !== undefined,
+            cachedSourceProbes: this.cachedSourceProbes.size,
             disposed: this.disposed
         });
     }
@@ -325,6 +349,34 @@ export class ExecutionInspectorController implements vscode.Disposable {
         return formatExecutionSummaryMarkdown(run, delta);
     }
 
+    /**
+     * Builds the canonical privacy-sanitized JSON report for `runId` using the
+     * active baseline selection (`compareRunId`).
+     */
+    public buildJsonExport(runId: string): string | undefined {
+        const run = this.store.getRun(runId);
+        if (!run) {
+            return undefined;
+        }
+        const baseline = resolveBaselineRun(this.store.getAllRuns(), run, this.compareRunId);
+        const delta = computeRunComparisonDelta(run, baseline);
+        return formatExecutionReportJson(run, delta);
+    }
+
+    /**
+     * Builds the formula-injection-safe, privacy-sanitized CSV report for `runId`
+     * using the active baseline selection (`compareRunId`).
+     */
+    public buildCsvExport(runId: string): string | undefined {
+        const run = this.store.getRun(runId);
+        if (!run) {
+            return undefined;
+        }
+        const baseline = resolveBaselineRun(this.store.getAllRuns(), run, this.compareRunId);
+        const delta = computeRunComparisonDelta(run, baseline);
+        return formatExecutionReportCsv(run, delta);
+    }
+
     private restorePersistedViewState(): void {
         const persisted = loadPersistedInspectorState(this.workspaceState, this.workspaceSignature);
         if (!persisted) {
@@ -332,7 +384,13 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
         this.uiState = {
             ...createDefaultInspectorUiState(),
-            ...persisted.uiPreferences
+            ...persisted.uiPreferences,
+            collapsedSections: persisted.uiPreferences.collapsedSections
+                ? {
+                    ...createDefaultInspectorUiState().collapsedSections,
+                    ...persisted.uiPreferences.collapsedSections
+                }
+                : createDefaultInspectorUiState().collapsedSections
         };
         this.suppressSelectionPush = true;
         try {
@@ -391,18 +449,87 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
     }
 
-    private buildSnapshotForPanel(): InspectorSnapshot {
+    private scheduleAsyncSourceProbeRefresh(run: ExecutionRun | undefined): void {
+        if (!run || this.disposed || this.sourceProbeRefreshInFlight) {
+            return;
+        }
+        // Historical source freshness only applies to terminal runs that captured sourceSnapshots.
+        // Skipping active runs and snapshot-less synthetic runs avoids unnecessary background disk
+        // probes and prevents spurious full-snapshot invalidations during streaming output_patch bursts.
+        const hasRecordedSnapshots = Boolean(
+            isTerminalRunStatus(run.status) &&
+            run.sourceSnapshots &&
+            Object.keys(run.sourceSnapshots).length > 0
+        );
+        const hasLocalFeatureUri = hasRecordedSnapshots && run.scenarios.some(sc =>
+            Boolean(sc.featureUri && /^file:/i.test(sc.featureUri))
+        );
+        if (!hasLocalFeatureUri) {
+            this.cachedSourceProbesRunId = run.id;
+            this.cachedSourceProbesAt = Date.now();
+            return;
+        }
+        const now = Date.now();
+        const isSameRun = this.cachedSourceProbesRunId === run.id;
+        if (isSameRun && now - this.cachedSourceProbesAt < 2000) {
+            return;
+        }
+        this.sourceProbeRefreshInFlight = true;
+        const targetRunId = run.id;
+        void probeRunSourceFilesAsync(run)
+            .then((nextProbes) => {
+                this.sourceProbeRefreshInFlight = false;
+                if (this.disposed) {
+                    return;
+                }
+                const currentSelected = this.store.getSelectedRun();
+                if (!currentSelected || currentSelected.id !== targetRunId) {
+                    return;
+                }
+                let changed = nextProbes.size !== this.cachedSourceProbes.size;
+                if (!changed) {
+                    for (const [k, v] of nextProbes.entries()) {
+                        const prev = this.cachedSourceProbes.get(k);
+                        if (!prev || prev.exists !== v.exists || prev.contentHash !== v.contentHash) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                this.cachedSourceProbesRunId = targetRunId;
+                this.cachedSourceProbes = nextProbes;
+                this.cachedSourceProbesAt = Date.now();
+                if (changed && this.panel?.visible) {
+                    this.dirtyData = true;
+                    this.scheduleCoalescedFlush();
+                }
+            })
+            .catch(() => {
+                this.sourceProbeRefreshInFlight = false;
+            });
+    }
+
+    private buildSnapshotForPanel(revision: number): InspectorSnapshot {
         if (this.compareRunId && !this.store.getRun(this.compareRunId)) {
             this.compareRunId = undefined;
         }
         const selectedRun = this.store.getSelectedRun();
         this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, selectedRun);
         this.activeRunIdForUi = selectedRun?.id;
+        if (selectedRun?.id !== this.cachedSourceProbesRunId) {
+            this.cachedSourceProbesRunId = undefined;
+            this.cachedSourceProbes.clear();
+            this.cachedSourceProbesAt = 0;
+        }
+        this.scheduleAsyncSourceProbeRefresh(selectedRun);
         return buildInspectorSnapshot(
             this.store,
             this.compareRunId,
             this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true,
-            this.uiState
+            this.uiState,
+            Date.now(),
+            this.cachedSourceProbes,
+            revision
         );
     }
 
@@ -434,6 +561,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private cleanupPanel(): void {
         this.clearUpdateTimer();
         this.panel = undefined;
+        this.snapshotRevision = 0;
         this.dirtyData = false;
         this.dirtySelection = false;
         this.deliveryDesynced = false;
@@ -442,6 +570,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
         this.lastSyncedRunId = undefined;
         this.lastSyncedCompareRunId = undefined;
         this.pendingOutputPatch = undefined;
+        this.cachedSourceProbesRunId = undefined;
+        this.cachedSourceProbes.clear();
+        this.cachedSourceProbesAt = 0;
+        this.sourceProbeRefreshInFlight = false;
         while (this.panelDisposables.length > 0) {
             const d = this.panelDisposables.pop();
             try {
@@ -566,7 +698,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
     }
 
     private handleSelectionOrVisibilityChange(): void {
-        if (this.disposed || !this.panel || this.suppressSelectionPush) {
+        if (this.disposed || this.suppressSelectionPush) {
+            return;
+        }
+        this.uiState.selectedStepId = this.store.getSelection().stepId;
+        if (!this.panel) {
             return;
         }
         this.retryScheduled = false;
@@ -746,7 +882,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.metrics.skippedWhileHidden++;
             return;
         }
-        const payload = this.buildSnapshotForPanel();
+        const revision = ++this.snapshotRevision;
+        const payload = this.buildSnapshotForPanel(revision);
         const version = ++this.updateVersion;
         this.dirtyData = false;
         this.dirtySelection = false;
@@ -768,6 +905,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
+        const activePanel = this.panel;
+        const isStillActive = (): boolean => !this.disposed && (!activePanel || this.panel === activePanel);
         const msg = validateInspectorMessage(raw);
         if (!msg) {
             return;
@@ -823,6 +962,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     const selectedRun = this.store.getSelectedRun();
                     const scenario = selectedRun?.scenarios.find(s => s.id === validScenarioId);
                     if (!scenario) {
+                        this.pushSelectionOrFullUpdate();
                         return; // Reject stale scenarioId without corrupting selection
                     }
                     if (validStepId !== undefined && !scenario.steps.some(st => st.id === validStepId)) {
@@ -837,6 +977,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     }
                 }
                 this.store.selectTab(msg.tab, validScenarioId, validStepId);
+                this.uiState.selectedStepId = this.store.getSelection().stepId;
                 this.persistCurrentViewState();
                 return;
             }
@@ -844,10 +985,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
             case 'selectScenario': {
                 const selectedRun = this.store.getSelectedRun();
                 if (!selectedRun) {
+                    this.pushSelectionOrFullUpdate();
                     return; // Reject stale scenario selection when no active/selected run exists
                 }
                 const scenario = selectedRun.scenarios.find(s => s.id === msg.scenarioId);
                 if (!scenario) {
+                    this.pushSelectionOrFullUpdate();
                     return; // Reject stale/unknown scenarioId without mutating tab or selection
                 }
                 const validStepId = msg.stepId !== undefined && scenario.steps.some(st => st.id === msg.stepId)
@@ -864,7 +1007,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
             case 'syncUiState':
                 this.uiState = {
                     ...this.uiState,
-                    ...msg.uiState
+                    ...msg.uiState,
+                    collapsedSections: msg.uiState.collapsedSections
+                        ? {
+                            ...createDefaultInspectorUiState().collapsedSections,
+                            ...this.uiState.collapsedSections,
+                            ...msg.uiState.collapsedSections
+                        }
+                        : this.uiState.collapsedSections
                 };
                 this.persistCurrentViewState();
                 return;
@@ -885,16 +1035,30 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 await vscode.commands.executeCommand(ALLOWED_INSPECTOR_HOST_COMMANDS[msg.type]);
                 return;
 
-            case 'openExecutionSettings':
+            case 'openExecutionSettings': {
+                const selectedRun = this.store.getSelectedRun();
+                const fw = (selectedRun?.framework || '').toLowerCase();
+                const query = fw.includes('pytest')
+                    ? '@ext:carloscamara.vscode-gherkin-powertools pytest.'
+                    : (!fw || fw.includes('behave')
+                        ? '@ext:carloscamara.vscode-gherkin-powertools behave.execution'
+                        : '@ext:carloscamara.vscode-gherkin-powertools');
                 await vscode.commands.executeCommand(
                     ALLOWED_INSPECTOR_HOST_COMMANDS.openExecutionSettings,
-                    '@ext:carloscamara.vscode-gherkin-powertools behave.execution'
+                    query
                 );
                 return;
+            }
 
             case 'copyText':
-                await vscode.env.clipboard.writeText(msg.text);
-                vscode.window.showInformationMessage(`${msg.label || 'Text'} copied to clipboard.`);
+                try {
+                    await this.writeClipboard(msg.text);
+                    vscode.window.showInformationMessage(`${msg.label || 'Text'} copied to clipboard.`);
+                } catch (err) {
+                    const detail = redactSensitiveFailureText(err instanceof Error ? err.message : String(err ?? 'Unknown clipboard error'));
+                    logger.warn(`ExecutionInspectorController: failed to copy ${msg.label || 'Text'} to clipboard: ${detail}`);
+                    vscode.window.showErrorMessage(`Failed to copy ${(msg.label || 'text').toLowerCase()} to clipboard. Please try again.`);
+                }
                 return;
 
             case 'exportMarkdown': {
@@ -903,8 +1067,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (!run || !markdown) {
                     return;
                 }
-                await vscode.env.clipboard.writeText(markdown);
-                vscode.window.showInformationMessage(`Execution summary for Run #${run.sequenceNumber} copied as Markdown.`);
+                try {
+                    await this.writeClipboard(markdown);
+                    vscode.window.showInformationMessage(`Execution summary for Run #${run.sequenceNumber} copied as Markdown.`);
+                } catch (err) {
+                    const detail = redactSensitiveFailureText(err instanceof Error ? err.message : String(err ?? 'Unknown clipboard error'));
+                    logger.warn(`ExecutionInspectorController: failed to copy Markdown summary for Run #${run.sequenceNumber}: ${detail}`);
+                    vscode.window.showErrorMessage(`Failed to copy execution summary for Run #${run.sequenceNumber} to clipboard.`);
+                }
                 return;
             }
 
@@ -914,7 +1084,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     vscode.window.showInformationMessage('Source navigation is not supported for this framework.');
                     return;
                 }
-                await this.openSourceUri(msg.uri, msg.line);
+                await this.openSourceUri(msg.uri, msg.line, activePanel);
                 return;
             }
 
@@ -931,16 +1101,22 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 }
                 const isTerminal = isTerminalRunStatus(run.status);
                 const staleOrDeleted = isTerminal && await this.isScenarioSourceStaleOrDeleted(run, scenario);
+                if (!isStillActive()) {
+                    return;
+                }
                 let loc = step.implementationLocation;
                 if (!loc && !step.isHook && !staleOrDeleted) {
-                    loc = await this.resolveStepImplementation(step, scenario, isTerminal);
+                    loc = await this.resolveStepImplementation(step, scenario, isTerminal, run.framework);
+                    if (!isStillActive()) {
+                        return;
+                    }
                     if (loc) {
                         this.store.setStepImplementationLocation(run.id, scenario.id, step.id, loc);
                         this.pushUpdateImmediate();
                     }
                 }
                 if (loc) {
-                    await this.openSourceUri(loc.uri, loc.line);
+                    await this.openSourceUri(loc.uri, loc.line, activePanel);
                 } else if (staleOrDeleted) {
                     vscode.window.showInformationMessage('Source feature file changed or was deleted after this run; step implementation cannot be reconstructed from edited files.');
                 } else {
@@ -960,11 +1136,79 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (isTerminal && await this.isScenarioSourceStaleOrDeleted(run, scenario)) {
                     return; // Never reconstruct historical step locations from modified/deleted feature files
                 }
-                const resolved = await this.resolveStepImplementation(step, scenario, isTerminal);
+                if (!isStillActive()) {
+                    return;
+                }
+                const resolved = await this.resolveStepImplementation(step, scenario, isTerminal, run.framework);
+                if (!isStillActive()) {
+                    return;
+                }
                 if (resolved) {
                     this.store.setStepImplementationLocation(run.id, scenario.id, step.id, resolved);
                     this.pushUpdateImmediate();
                 }
+                return;
+            }
+
+            case 'requestScenarioDetail': {
+                const selectedRun = this.store.getSelectedRun();
+                if (!selectedRun || selectedRun.id !== msg.runId || msg.revision !== this.snapshotRevision) {
+                    this.metrics.staleDetailRequestsIgnored++;
+                    return;
+                }
+                const scenario = selectedRun.scenarios.find(s => s.id === msg.scenarioId);
+                if (!scenario) {
+                    this.metrics.staleDetailRequestsIgnored++;
+                    return;
+                }
+                if (!this.panel || !this.isPanelVisible()) {
+                    return;
+                }
+                const probes = this.cachedSourceProbesRunId === selectedRun.id ? this.cachedSourceProbes : undefined;
+                const freshness = assessSingleScenarioSourceFreshness(selectedRun, scenario, probes);
+                const scenarioView = buildScenarioDetailView(
+                    scenario,
+                    resolveWorkspaceRootForRun(selectedRun),
+                    freshness,
+                    true
+                );
+                const version = ++this.updateVersion;
+                this.metrics.incrementalPatchesSent++;
+                this.metrics.detailPatchesSent++;
+                this.postHostMessage({
+                    protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                    type: 'scenario_detail_patch',
+                    version,
+                    runId: selectedRun.id,
+                    revision: this.snapshotRevision,
+                    scenario: scenarioView
+                });
+                return;
+            }
+
+            case 'requestRunOutput': {
+                const selectedRun = this.store.getSelectedRun();
+                if (!selectedRun || selectedRun.id !== msg.runId || msg.revision !== this.snapshotRevision) {
+                    this.metrics.staleDetailRequestsIgnored++;
+                    return;
+                }
+                if (!this.panel || !this.isPanelVisible()) {
+                    return;
+                }
+                const output = buildRedactedRunOutput(selectedRun);
+                const version = ++this.updateVersion;
+                this.metrics.incrementalPatchesSent++;
+                this.metrics.detailPatchesSent++;
+                this.postHostMessage({
+                    protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                    type: 'run_output_patch',
+                    version,
+                    runId: selectedRun.id,
+                    revision: this.snapshotRevision,
+                    output,
+                    ...(selectedRun.outputTruncated !== undefined ? { outputTruncated: selectedRun.outputTruncated } : {}),
+                    ...(selectedRun.outputOmittedChars !== undefined ? { outputOmittedChars: selectedRun.outputOmittedChars } : {})
+                });
                 return;
             }
 
@@ -1144,9 +1388,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
         return !probe.exists || probe.isStale;
     }
 
-    private async openSourceUri(rawUri: string, line?: number): Promise<void> {
+    private async openSourceUri(rawUri: string, line?: number, activePanel?: vscode.WebviewPanel): Promise<void> {
+        const isStillActive = (): boolean => !this.disposed && (!activePanel || this.panel === activePanel);
         const uri = isAllowedOpenFileUri(rawUri);
-        if (!uri) {
+        if (!uri || !isStillActive()) {
             return;
         }
 
@@ -1163,6 +1408,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
             ? selectedRun.sourceSnapshots[normalizeCanonicalComparisonUri(uri.toString())]
             : undefined;
         const probe = await probeNavigationTarget(uri, recordedSnapshot);
+        if (!isStillActive()) {
+            return;
+        }
         if (!probe.exists) {
             this.pushUpdateImmediate();
             const missingDetail = uri.scheme === 'file' && probe.errorKind === 'missing'
@@ -1179,6 +1427,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
         try {
             const doc = await vscode.workspace.openTextDocument(uri);
+            if (!isStillActive()) {
+                return;
+            }
             const targetColumn = this.panel?.viewColumn === vscode.ViewColumn.One
                 ? vscode.ViewColumn.Beside
                 : vscode.ViewColumn.One;
@@ -1217,11 +1468,18 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private async resolveStepImplementation(
         step: StepExecution,
         scenario: ScenarioExecution,
-        isTerminalRun: boolean = false
+        isTerminalRun: boolean = false,
+        runFramework?: string
     ): Promise<SourceLocationRef | undefined> {
+        const normalizedFramework = (runFramework || '').trim().toLowerCase();
+        // SymbolCache only indexes Behave step definitions; never cross-resolve non-Behave runs against it
+        if (normalizedFramework.length > 0 && !normalizedFramework.includes('behave')) {
+            return undefined;
+        }
+        const scopeUri = scenario.featureUri ? isAllowedOpenFileUri(scenario.featureUri) : undefined;
         try {
             const semanticType = this.inferSemanticType(step.keyword);
-            const matches = await this.symbolCache.getStepDefinitions(step.text, semanticType);
+            const matches = await this.symbolCache.getStepDefinitions(step.text, semanticType, scopeUri);
             if (!matches || matches.length !== 1) {
                 return undefined;
             }
@@ -1233,20 +1491,17 @@ export class ExecutionInspectorController implements vscode.Disposable {
             };
         } catch {
             // Never re-read edited feature files to reconstruct step semantics for completed historical runs
-            if (!isTerminalRun && scenario.featureUri && step.location?.line) {
+            if (!isTerminalRun && scopeUri && step.location?.line) {
                 try {
-                    const uri = isAllowedOpenFileUri(scenario.featureUri);
-                    if (uri) {
-                        const doc = await vscode.workspace.openTextDocument(uri);
-                        const semantic = dialectService.resolveDocumentLineSemanticType(doc, Math.max(0, step.location.line - 1));
-                        const matches = await this.symbolCache.getStepDefinitions(step.text, semantic);
-                        if (matches.length === 1) {
-                            return {
-                                uri: matches[0].uri.toString(),
-                                line: matches[0].decoratorRange.start.line + 1,
-                                displayPath: SourceLocationPresenter.formatShort(matches[0].uri)
-                            };
-                        }
+                    const doc = await vscode.workspace.openTextDocument(scopeUri);
+                    const semantic = dialectService.resolveDocumentLineSemanticType(doc, Math.max(0, step.location.line - 1));
+                    const matches = await this.symbolCache.getStepDefinitions(step.text, semantic, scopeUri);
+                    if (matches.length === 1) {
+                        return {
+                            uri: matches[0].uri.toString(),
+                            line: matches[0].decoratorRange.start.line + 1,
+                            displayPath: SourceLocationPresenter.formatShort(matches[0].uri)
+                        };
                     }
                 } catch {
                     return undefined;

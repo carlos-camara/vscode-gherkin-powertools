@@ -16,6 +16,7 @@ const {
 
 const {
     buildSyntheticShowcaseStore,
+    buildSyntheticPytestBddShowcaseStore,
     buildCandidateShowcaseHtml
 } = require(path.join(REPO_ROOT, 'scripts', 'capture-inspector-media.js'));
 
@@ -67,14 +68,16 @@ suite('Execution Inspector Screenshots & Demo GIF Validation Suite', () => {
         assert.deepStrictEqual(result.errors, [], `Media validation errors: ${result.errors.join('; ')}`);
         assert.strictEqual(result.ok, true);
 
-        // Verify all 7 declared assets are present with expected formats
-        assert.strictEqual(EXPECTED_INSPECTOR_MEDIA.length, 7);
+        // Verify all 9 declared assets are present with expected formats
+        assert.strictEqual(EXPECTED_INSPECTOR_MEDIA.length, 9);
         assert.ok(result.assets['overview-dark'], 'Expected overview-dark PNG metadata');
         assert.ok(result.assets['overview-light'], 'Expected overview-light PNG metadata');
         assert.ok(result.assets['timeline-examples'], 'Expected timeline-examples PNG metadata');
         assert.ok(result.assets['failures'], 'Expected failures PNG metadata');
         assert.ok(result.assets['narrow'], 'Expected narrow PNG metadata');
         assert.ok(result.assets['demo-gif'], 'Expected demo-gif GIF metadata');
+        assert.ok(result.assets['pytest-bdd-light'], 'Expected pytest-bdd-light PNG metadata');
+        assert.ok(result.assets['pytest-bdd-dark'], 'Expected pytest-bdd-dark PNG metadata');
         assert.ok(result.assets['dashboard-gif'], 'Expected dashboard-gif GIF metadata');
 
         // Animated GIF has native crisp resolution (>= 1000px) and Light-first pacing (4 Light frames + 1 brief Dark frame)
@@ -94,7 +97,7 @@ suite('Execution Inspector Screenshots & Demo GIF Validation Suite', () => {
         );
 
         // PNG screenshots carry zero ancillary text metadata chunks
-        for (const role of ['overview-dark', 'overview-light', 'timeline-examples', 'failures', 'narrow']) {
+        for (const role of ['overview-dark', 'overview-light', 'timeline-examples', 'failures', 'narrow', 'pytest-bdd-light', 'pytest-bdd-dark']) {
             assert.deepStrictEqual(
                 result.assets[role].textChunks,
                 [],
@@ -106,9 +109,12 @@ suite('Execution Inspector Screenshots & Demo GIF Validation Suite', () => {
         const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
         const runAndDebug = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'run_and_debug.md'), 'utf8');
         const gherkinHealth = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'gherkin_health.md'), 'utf8');
+        const pytestBddDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'pytest_bdd.md'), 'utf8');
         assert.ok(readme.includes('execution-inspector-demo.gif'), 'README must embed execution-inspector-demo.gif');
         assert.ok(readme.includes('dashboard.gif'), 'README must embed dashboard.gif');
         assert.ok(gherkinHealth.includes('dashboard.gif'), 'docs/gherkin_health.md must embed dashboard.gif');
+        assert.ok(pytestBddDoc.includes('execution-inspector-pytest-bdd-light.png'), 'docs/pytest_bdd.md must embed pytest-bdd Light capture');
+        assert.ok(pytestBddDoc.includes('execution-inspector-pytest-bdd-dark.png'), 'docs/pytest_bdd.md must embed pytest-bdd Dark capture');
         for (const spec of EXPECTED_INSPECTOR_MEDIA.filter((s: { role: string }) => s.role !== 'dashboard-gif')) {
             const basename = path.basename(spec.relativePath);
             assert.ok(
@@ -217,6 +223,31 @@ suite('Execution Inspector Screenshots & Demo GIF Validation Suite', () => {
             }
         } finally {
             store.dispose();
+        }
+
+        // Verify pytest-bdd synthetic showcase store also renders cleanly in Light/Dark without leaks
+        const pytestShowcase = buildSyntheticPytestBddShowcaseStore();
+        try {
+            const pytestLightPng = parsePngMetadata(
+                fs.readFileSync(path.join(REPO_ROOT, 'assets', 'execution-inspector-pytest-bdd-light.png'))
+            );
+            const pytestDarkPng = parsePngMetadata(
+                fs.readFileSync(path.join(REPO_ROOT, 'assets', 'execution-inspector-pytest-bdd-dark.png'))
+            );
+            assert.ok(pytestDarkPng.meanLuminance < 80, `pytest-bdd dark screenshot too bright: ${pytestDarkPng.meanLuminance}`);
+            assert.ok(pytestLightPng.meanLuminance > 180, `pytest-bdd light screenshot too dark: ${pytestLightPng.meanLuminance}`);
+            assert.ok(pytestLightPng.meanLuminance - pytestDarkPng.meanLuminance >= 140);
+
+            const pytestHtmlOut = buildCandidateShowcaseHtml({
+                store: pytestShowcase.store,
+                tab: 'overview',
+                theme: 'light',
+                selectedScenarioId: pytestShowcase.outlineScenarioId
+            });
+            assert.ok(pytestHtmlOut.html.includes('pytest-bdd'), 'Rendered pytest-bdd showcase HTML must identify pytest-bdd');
+            assert.deepStrictEqual(scanForPrivatePathsOrSecrets(pytestHtmlOut.html), []);
+        } finally {
+            pytestShowcase.store.dispose();
         }
 
         // Verify demo GIF binary contains zero comment leaks or private path strings

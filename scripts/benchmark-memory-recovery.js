@@ -201,10 +201,19 @@ function createVscodeShim() {
             },
             showInformationMessage: async () => undefined,
             showWarningMessage: async () => undefined,
-            showErrorMessage: async () => undefined
+            showErrorMessage: async () => undefined,
+            createOutputChannel: () => ({
+                appendLine: () => {},
+                append: () => {},
+                clear: () => {},
+                show: () => {},
+                dispose: () => {}
+            })
         },
         workspace: {
+            isTrusted: true,
             workspaceFolders: [],
+            textDocuments: [],
             getConfiguration: () => ({ get: (_k, d) => d }),
             asRelativePath: (u) => (typeof u === 'string' ? u : u.fsPath)
         },
@@ -350,6 +359,114 @@ function runSyntheticExecution(store, runId, workspaceId, scenarioCount, stepsPe
     });
 }
 
+function runSyntheticPytestOutlineExecution(store, runId, workspaceId, rowCount, logChunkSize) {
+    const startTime = Date.now();
+    const featureUri = `${workspaceId}/features/large_outline.feature`;
+    store.applyEvent({
+        type: 'run_started',
+        runId,
+        name: `pytest-bdd Outline ${runId}`,
+        framework: 'pytest-bdd',
+        mode: 'run',
+        workspaceId,
+        workspaceName: path.basename(workspaceId),
+        capabilities: {
+            stepStatus: true,
+            stepDurations: true,
+            stepTimestamps: false,
+            hookDurations: true,
+            structuredAssertionDiff: false,
+            executionLogs: true,
+            stepOutput: false,
+            sourceNavigation: true,
+            debugging: true,
+            outlineExampleGranularity: true
+        },
+        totalSelected: rowCount,
+        timestamp: startTime
+    });
+
+    const chunk = logChunkSize > 0 ? 'P'.repeat(logChunkSize) + '\n' : '';
+    const batch = [];
+    for (let r = 0; r < rowCount; r++) {
+        const scenarioId = `${featureUri}#scenario:${10 + r}`;
+        const runtimeNodeId = `tests/test_outline.py::test_large_outline[tier_${r % 4}-row_${r}]`;
+        batch.push({
+            type: 'scenario_enqueued',
+            runId,
+            scenario: {
+                id: scenarioId,
+                testItemId: scenarioId,
+                featureId: featureUri,
+                featureName: 'Large pytest-bdd Outline',
+                featureUri,
+                scenarioId: `${featureUri}#scenario:3`,
+                scenarioName: 'Evaluate tiered pricing',
+                exampleId: scenarioId,
+                exampleGroup: `Examples: Block ${(r % 2) + 1}`,
+                exampleGroupIndex: r % 2,
+                exampleGroupLine: r % 2 === 0 ? 8 : 520,
+                exampleRowIndex: r,
+                exampleLabel: `tier_${r % 4} | ${r}`,
+                exampleRowValues: `tier=tier_${r % 4} | amount=${r}`,
+                exampleColumns: ['tier', 'amount'],
+                exampleValues: [`tier_${r % 4}`, String(r)],
+                isOutlineExample: true,
+                runtimeNodeId,
+                customParameterId: `tier_${r % 4}-row_${r}`,
+                bindingName: 'test_large_outline',
+                line: 10 + r
+            }
+        });
+        batch.push({
+            type: 'scenario_started',
+            runId,
+            scenarioId,
+            runtimeNodeId,
+            timestamp: startTime + r * 2
+        });
+        batch.push({
+            type: 'step_finished',
+            runId,
+            scenarioId,
+            stepId: `${scenarioId}#step:0`,
+            index: 0,
+            keyword: 'Given',
+            text: `tier tier_${r % 4} with amount ${r}`,
+            status: r % 50 === 0 ? 'failed' : 'passed',
+            durationMs: 2,
+            timingSource: 'framework',
+            endTime: startTime + r * 2 + 1,
+            error: r % 50 === 0 ? { message: `AssertionError: unexpected amount ${r}`, exceptionType: 'AssertionError' } : undefined
+        });
+        if (chunk.length > 0 && r % 5 === 0) {
+            batch.push({
+                type: 'output_appended',
+                runId,
+                scenarioId,
+                text: chunk
+            });
+        }
+        batch.push({
+            type: 'scenario_finished',
+            runId,
+            scenarioId,
+            status: r % 50 === 0 ? 'failed' : 'passed',
+            durationMs: 3,
+            timingSource: 'framework',
+            endTime: startTime + r * 2 + 2
+        });
+    }
+    store.updateActiveEventOverhead(runId, rowCount * 128);
+    store.applyEventBatch(batch);
+    store.applyEvent({
+        type: 'run_finished',
+        runId,
+        status: 'failed',
+        timestamp: startTime + rowCount * 2 + 10
+    });
+}
+
 async function main() {
     const jsonOnly = process.argv.includes('--json');
     const origLoad = Module._load;
@@ -486,7 +603,50 @@ async function main() {
         });
 
         // ------------------------------------------------------------------
-        // Scenario 4: Multi-Root Workspace Removal Recovery
+        // Scenario 4: Repeated pytest-bdd Large Outlines (15 cycles x 300 rows) + Open/Close
+        // ------------------------------------------------------------------
+        store.clearCompletedHistory();
+        for (let i = 0; i < 3; i++) {
+            runSyntheticPytestOutlineExecution(store, `pytest-warmup-${i}`, wsA, 300, 1024);
+            controller.open({ tab: 'timeline' });
+            tracker.lastPanel.dispose();
+            tracker.lastPanel = null;
+        }
+        const pytestStartMB = forceGcAndSampleHeapMB();
+        for (let i = 0; i < 12; i++) {
+            runSyntheticPytestOutlineExecution(store, `pytest-outline-${i}`, wsA, 300, 1024);
+            controller.open({ tab: 'timeline' });
+            tracker.lastPanel.dispose();
+            tracker.lastPanel = null;
+        }
+        const pytestEndMB = forceGcAndSampleHeapMB();
+        const pytestStore = store.getInternalResourceCounts();
+        const pytestBudget = store.getMemoryBudgetSnapshot();
+        const pytestCtrl = controller.getLifecycleResourceCounts();
+
+        scenarios.push({
+            name: 'pytest-bdd large outlines (15 cycles x 300 rows + open/close)',
+            warmupHeapMB: pytestStartMB,
+            stabilizedHeapMB: pytestEndMB,
+            heapDeltaMB: Number((pytestEndMB - pytestStartMB).toFixed(2)),
+            retainedRuns: pytestStore.runsById,
+            retainedBytesKB: Number((pytestBudget.retainedBytes / 1024).toFixed(1)),
+            retainedRecords: pytestBudget.retainedRecords,
+            evictedRuns: pytestBudget.evictedCompletedRuns,
+            activePanelListeners: tracker.activePanelListeners,
+            panelDisposables: pytestCtrl.panelDisposables,
+            withinBudget:
+                pytestStore.runsById <= 5 &&
+                pytestStore.activeEventOverheadEntries === 0 &&
+                pytestStore.activeEventOverheadBytes === 0 &&
+                pytestBudget.retainedBytes <= pytestBudget.maxTotalRetainedBytes &&
+                pytestBudget.retainedRecords <= pytestBudget.maxTotalRetainedRecords &&
+                pytestCtrl.cachedSourceProbes === 0 &&
+                tracker.activePanelListeners === 0
+        });
+
+        // ------------------------------------------------------------------
+        // Scenario 5: Multi-Root Workspace Removal Recovery
         // ------------------------------------------------------------------
         store.clearCompletedHistory();
         const wsBaselineMB = forceGcAndSampleHeapMB();

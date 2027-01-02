@@ -65,7 +65,8 @@ export function getTimelineViewScript(): string {
         let slowestScenario = null;
         let slowestDur = 0;
         for (const sc of run.scenarios) {
-            if (sc.steps && sc.steps.length > 0 && typeof sc.durationMs === 'number' && sc.durationMs > slowestDur) {
+            const scHasSteps = (sc.steps && sc.steps.length > 0) || (typeof sc.stepCount === 'number' && sc.stepCount > 0);
+            if (scHasSteps && typeof sc.durationMs === 'number' && sc.durationMs > slowestDur) {
                 slowestDur = sc.durationMs;
                 slowestScenario = sc;
             }
@@ -170,7 +171,8 @@ export function getTimelineViewScript(): string {
         const notExecutedSteps = steps.filter(s => s.status === 'not_executed').length;
         const unknownSteps = steps.filter(s => s.status === 'unknown').length;
         const cancelledSteps = steps.filter(s => s.status === 'cancelled').length;
-        const isDeletedSelected = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
+        const selectedFreshness = getScenarioFreshness(run, selected);
+        const isDeletedSelected = Boolean(selectedFreshness && selectedFreshness.state === 'deleted');
         const canRunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedSelected && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebugSc = Boolean(canRunSc && run.capabilities.debugging);
 
@@ -194,7 +196,11 @@ export function getTimelineViewScript(): string {
             const inProgressSteps = steps.length - (passedSteps + failedSteps + skippedSteps + notExecutedSteps + unknownSteps + cancelledSteps);
             if (inProgressSteps > 0) { stepSummaryParts.push(inProgressSteps + ' in progress'); }
         }
-        const stepCountSummary = steps.length > 0
+        const stepCountSummary = selected.detailsDeferred
+            ? (typeof selected.stepCount === 'number' && selected.stepCount > 0
+                ? (selected.stepCount + ' step' + (selected.stepCount === 1 ? '' : 's') + ' (loading…)')
+                : 'Loading step details…')
+            : (steps.length > 0
             ? (stepSummaryParts.length === 1 && passedSteps === steps.length
                 ? (passedSteps + ' step' + (passedSteps === 1 ? '' : 's') + ' passed')
                 : (stepSummaryParts.length > 0 ? stepSummaryParts.join(', ') : (steps.length + ' step' + (steps.length === 1 ? '' : 's'))))
@@ -206,7 +212,7 @@ export function getTimelineViewScript(): string {
                         ? 'Outcome unknown — run ended before reporting result'
                         : (selected.status === 'cancelled'
                             ? 'Cancelled before execution'
-                            : (selected.status === 'pending' ? (run.isActive ? 'Queued in active execution' : 'Not executed in this run') : 'No steps recorded')))));
+                            : (selected.status === 'pending' ? (run.isActive ? 'Queued in active execution' : 'Not executed in this run') : 'No steps recorded'))))));
 
         const summaryHtml = '<section class="section-card">' +
             '<div class="section-header" style="margin-bottom:6px;">' +
@@ -222,20 +228,30 @@ export function getTimelineViewScript(): string {
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
                     '<span class="meta-pill status-' + safeCssToken(selected.status) + '">' + esc(statusLabel(selected.status)) + '</span>' +
-                    (typeof selected.durationMs === 'number' ? '<span class="meta-pill">' + esc(fmtMs(selected.durationMs)) + '</span>' : '') +
+                    (outcomeAnnotationLabel(selected.outcomeAnnotation)
+                        ? '<span class="meta-pill" title="Normalized framework outcome annotation">' + esc(outcomeAnnotationLabel(selected.outcomeAnnotation)) + '</span>'
+                        : '') +
+                    (selected.failureOrigin && selected.failureOrigin !== 'step' && failureOriginLabel(selected.failureOrigin, selected.failurePhase)
+                        ? '<span class="meta-pill status-errored" title="Failure occurred outside Gherkin step execution">' + esc(failureOriginLabel(selected.failureOrigin, selected.failurePhase)) + '</span>'
+                        : '') +
+                    (typeof selected.durationMs === 'number'
+                        ? '<span class="meta-pill" title="' + escAttr('Timing provenance: ' + timingProvenanceLabel(selected.timingSource || 'framework')) + '">' + esc(fmtMs(selected.durationMs) + (selected.timingSource ? ' · ' + timingProvenanceLabel(selected.timingSource) : '')) + '</span>'
+                        : (selected.timingSource === 'unavailable'
+                            ? '<span class="meta-pill" title="Framework did not report duration; no synthetic timing fabricated">Timing unavailable</span>'
+                            : '')) +
                     (canRunSc
                         ? '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(selected.id) + '" title="Run this scenario via native TestController">' + svgIcon('play', 11) + '<span>Run</span></button>'
                         : '') +
                     (canDebugSc
                         ? '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(selected.id) + '" title="Debug this scenario">' + svgIcon('bug', 12) + '<span>Debug</span></button>'
                         : '') +
-                    (selected.sourceFreshness && selected.sourceFreshness.state === 'deleted'
-                        ? '<span class="meta-pill delta-warn" title="' + escAttr(selected.sourceFreshness.reason || 'Source file was deleted after this execution') + '">Deleted source</span>'
-                        : (selected.sourceFreshness && selected.sourceFreshness.state === 'modified'
-                            ? '<span class="meta-pill delta-warn" title="' + escAttr(selected.sourceFreshness.reason || 'Source file was edited after this execution') + '">Stale source</span>'
+                    (selectedFreshness && selectedFreshness.state === 'deleted'
+                        ? '<span class="meta-pill delta-warn" title="' + escAttr(selectedFreshness.reason || 'Source file was deleted after this execution') + '">Deleted source</span>'
+                        : (selectedFreshness && selectedFreshness.state === 'modified'
+                            ? '<span class="meta-pill delta-warn" title="' + escAttr(selectedFreshness.reason || 'Source file was edited after this execution') + '">Stale source</span>'
                             : '')) +
                     (isSafeSourceUri(selected.featureUri) && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(selected.line, 1) + '"' + (selected.sourceFreshness && selected.sourceFreshness.state === 'deleted' ? ' disabled title="Source feature file was deleted after this execution"' : (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? ' title="Source file was edited after this run; recorded line may be stale"' : '')) + '>' + svgIcon('file', 12) + '<span>' + (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? 'Open Feature (Stale)' : 'Open Feature') + '</span></button>'
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(selected.line, 1) + '"' + (selectedFreshness && selectedFreshness.state === 'deleted' ? ' disabled title="Source feature file was deleted after this execution"' : (selectedFreshness && selectedFreshness.state === 'modified' ? ' title="Source file was edited after this run; recorded line may be stale"' : '')) + '>' + svgIcon('file', 12) + '<span>' + (selectedFreshness && selectedFreshness.state === 'modified' ? 'Open Feature (Stale)' : 'Open Feature') + '</span></button>'
                         : '') +
                     (isFail(selected.status)
                         ? '<button class="btn compact danger" type="button" data-action="open-failure-scenario" data-scenario-id="' + esc(selected.id) + '">Inspect Failure</button>'
@@ -245,13 +261,31 @@ export function getTimelineViewScript(): string {
         '</section>' +
         renderOutlineResultsCard(run, selected);
 
+        if (selected.detailsDeferred) {
+            const loadingCard = '<section class="section-card timeline-empty-card" role="status" aria-busy="true" data-loading-scenario-detail="' + escAttr(selected.id) + '" aria-label="Loading step execution timeline">' +
+                '<div class="timeline-empty-banner">' +
+                    '<span class="timeline-empty-icon running" aria-hidden="true">●</span>' +
+                    '<div style="flex:1;min-width:0;">' +
+                        '<div style="font-weight:600;font-size:13.5px;">Loading step timeline...</div>' +
+                        '<div style="font-size:12px;color:var(--ei-muted);margin-top:3px;line-height:1.5;">Fetching step timings, source links, and details for this scenario.</div>' +
+                    '</div>' +
+                '</div>' +
+            '</section>';
+            return unsupportedStepsBanner + selectorBar + hiddenSelectionBanner + summaryHtml + loadingCard;
+        }
+
         if (steps.length === 0) {
             let emptyHeading = run.capabilities.stepStatus ? 'No Step Events Recorded' : 'Step Details Unsupported';
             let emptyDesc = run.capabilities.stepStatus
                 ? 'This scenario completed without emitting individual step events.'
                 : 'Step-level execution details are not provided by this framework.';
 
-            if (selected.status === 'skipped') {
+            if (selected.outcomeAnnotation === 'xfail') {
+                emptyHeading = 'Expected Failure (XFAIL)';
+                emptyDesc = selected.skipReason
+                    ? 'Reported expected-failure reason from test runner:'
+                    : 'This scenario failed as expected (marked xfail).';
+            } else if (selected.status === 'skipped') {
                 emptyHeading = 'Scenario Skipped';
                 emptyDesc = selected.skipReason
                     ? 'Reported skip reason from test runner:'
@@ -270,6 +304,15 @@ export function getTimelineViewScript(): string {
             } else if (selected.status === 'cancelled') {
                 emptyHeading = 'Scenario Cancelled';
                 emptyDesc = 'The test run was cancelled before this scenario executed.';
+            } else if (selected.failureOrigin === 'setup' && selected.error) {
+                emptyHeading = 'Setup / Fixture Error (Before Steps Ran)';
+                emptyDesc = 'A fixture or setup hook failed before scenario steps could execute:';
+            } else if (selected.failureOrigin === 'teardown' && selected.error) {
+                emptyHeading = 'Teardown Error';
+                emptyDesc = 'A fixture or teardown hook failed while cleaning up after the scenario:';
+            } else if (selected.failureOrigin === 'scenario_body' && selected.error) {
+                emptyHeading = 'Scenario Body Failure';
+                emptyDesc = 'The scenario test function failed outside a Gherkin step definition:';
             } else if (run.capabilities.stepStatus && selected.status === 'errored' && selected.error) {
                 emptyHeading = 'Failed Before Running Steps';
                 emptyDesc = 'The runner reported an error before any steps in this scenario executed:';
@@ -395,10 +438,17 @@ export function getTimelineViewScript(): string {
                   const durText = st.status === 'running' && typeof st.startTime === 'number' && Number.isFinite(st.startTime)
                       ? fmtMs(Math.max(0, Date.now() - st.startTime))
                       : ((st.status === 'skipped' || st.status === 'not_executed' || st.status === 'unknown' || st.status === 'cancelled') ? statusLabel(st.status) : fmtPerfMs(st.durationMs));
-                  const bgBadge = st.isBackground
-                      ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;flex-shrink:0;" title="' + (st.origin === 'rule_background' ? 'Inherited from Rule Background' : 'Inherited from Feature Background') + '">' + (st.origin === 'rule_background' ? 'Rule BG' : (st.origin === 'feature_background' ? 'Feature BG' : 'BG')) + '</span>'
+                  const showBgBadge = st.origin === 'feature_background' || st.origin === 'rule_background' || st.isBackground === true;
+                  const bgTitle = st.origin === 'rule_background'
+                      ? 'Inherited from Rule Background'
+                      : (st.origin === 'feature_background' ? 'Inherited from Feature Background' : 'Inherited from Background');
+                  const bgLabel = st.origin === 'rule_background'
+                      ? 'Rule BG'
+                      : (st.origin === 'feature_background' ? 'Feature BG' : 'BG');
+                  const bgBadge = showBgBadge
+                      ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;flex-shrink:0;" title="' + bgTitle + '">' + bgLabel + '</span>'
                       : '';
-                  return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + escAttr(st.id) + '">' +
+                  return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + escAttr(st.id) + '" data-step-key="' + escAttr(st.id) + '" aria-current="' + (isSel ? 'step' : 'false') + '" tabindex="' + (isSel ? '0' : '-1') + '">' +
                       '<div class="waterfall-step-label" title="' + escAttr(fullPlain) + '"><span class="waterfall-step-text">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + '</span>' + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
                       '<div class="waterfall-track">' +
                           (typeof st.durationMs === 'number' && Number.isFinite(st.durationMs)
@@ -425,7 +475,7 @@ export function getTimelineViewScript(): string {
                 '<div class="map-header-left">' +
                     '<h3 class="section-title">Step Execution Timeline</h3>' +
                     '<span class="map-count-pill">' + steps.length + ' step' + (steps.length === 1 ? '' : 's') + '</span>' +
-                    '<span class="section-info-btn" tabindex="0" data-hover-insight="timeline" aria-label="How to read Step Execution Timeline">' + svgIcon('info', 12) + '</span>' +
+                    '<button type="button" class="section-info-btn" data-action="toggle-insight" data-hover-insight="timeline" aria-label="How to read Step Execution Timeline" aria-expanded="false">' + svgIcon('info', 12) + '</button>' +
                 '</div>' +
                 '<span class="meta-pill">' + esc(modeNote) + '</span>' +
             '</div>' +
@@ -498,6 +548,14 @@ export function getTimelineViewScript(): string {
             '</section>';
         }
 
-        return unsupportedStepsBanner + selectorBar + hiddenSelectionBanner + summaryHtml + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
+        const phaseFailureBanner = (
+            selected.error &&
+            (selected.failureOrigin === 'setup' || selected.failureOrigin === 'teardown' || selected.failureOrigin === 'scenario_body')
+        )
+            ? '<div class="banner error" role="alert" style="margin-bottom:10px;"><div><strong>' + esc(failureOriginLabel(selected.failureOrigin, selected.failurePhase)) + ':</strong> ' + esc(extractErrorHeadline(selected)) + '</div>' +
+                '<button class="btn compact" type="button" data-action="open-failure-scenario" data-scenario-id="' + escAttr(selected.id) + '">Inspect Failure</button></div>'
+            : '';
+
+        return unsupportedStepsBanner + selectorBar + hiddenSelectionBanner + summaryHtml + phaseFailureBanner + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
     }`;
 }

@@ -1,6 +1,6 @@
 # ▶️ Execute Tests from the Test Explorer
 
-Gherkin PowerTools integrates natively with the **VS Code Testing sidebar** — no terminal commands needed.
+Gherkin PowerTools integrates natively with the **VS Code Testing sidebar**, with no terminal commands needed.
 
 Open the Testing sidebar by clicking the flask icon in the Activity Bar, or run **View: Show Testing** from the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`).
 
@@ -14,25 +14,28 @@ The sidebar shows a **real-time, structured tree** of your entire workspace:
 📁 features/
   📄 login.feature
     ├─ ▶ Scenario: Successful login
-    ├─ ▶ Scenario: Failed login — wrong password
+    ├─ ▶ Scenario: Failed login (wrong password)
     └─ ▶ Scenario Outline: Login with roles
          ├─ ▶ Row: admin / read-write
          └─ ▶ Row: editor / read-only
 ```
 
-The tree updates **as you type** (with a 400 ms debounce) — no save required. Add a new scenario and it appears in the sidebar instantly.
+The tree updates **as you type** (with a 400 ms debounce), with no save required. Add a new scenario and it appears in the sidebar instantly.
 
 ---
 
-## Running Tests
+## Running Tests (Behave & `pytest-bdd`)
 
 Click **▶** next to any item to run it:
 
-- **Feature file** — runs the entire file with `behave <path>`
-- **Scenario** — runs only that scenario by line number: `behave --no-skipped <path>:<line>`
-- **Example row** — runs only that specific parameterized case
+- **Feature file**: runs the entire `.feature` file (Behave `<path>`, or exact collected BDD `nodeid`s for `pytest-bdd`)
+- **Scenario**: runs only that scenario without broadening scope
+- **Example row**: runs only that specific parameterized case
 
-Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`, `○ skipped`) and **inherited Test Explorer tag filtering** (`@gherkin-tests:@tag`). After completion, each item receives a **pass ✅** or **fail ❌** badge.
+For **`pytest-bdd`** workspaces, click **Refresh** in the Testing sidebar inside a trusted workspace to run `python -m pytest --collect-only` first.
+Ordinary non-BDD pytest unit tests stay excluded from the Gherkin tree and never execute, and `pytest-bdd` runs require serial mode (active `pytest-xdist` / retry flags are explicitly guarded rather than silently altering project config).
+
+Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`, `– skipped`) and **inherited Test Explorer tag filtering** (`@gherkin-tests:@tag`). After completion, each item receives a **pass ✅** or **fail ❌** badge.
 
 ---
 
@@ -40,12 +43,12 @@ Live output streams to the VS Code **Test Results** panel with **inline step dur
 
 Click **🐞** next to any item to launch a full VS Code debug session:
 
-- Behave runs under **`debugpy`** — the official Python debug adapter
-- Set a breakpoint in any Python step definition file and execution pauses there while the active step stays highlighted live inside your `.feature` file (without stealing focus from Python)
-- VS Code automatically switches to the **Debug Console** where Behave output streams in real-time
+- Both Behave and `pytest-bdd` run under **`debugpy`** (the official Python debug adapter)
+- Set a breakpoint in any Python step definition or fixture file and execution pauses there while the active step stays highlighted live inside your `.feature` file (without stealing focus from Python)
+- VS Code automatically switches to the **Debug Console** where runner output streams in real-time
 - Inspect **variables**, **call stack**, and use the **Debug Console** to evaluate expressions
 - The spinner clears automatically when the session ends
-- **Test Results are not modified** — your previous ✅ / ❌ history is preserved intact after debugging
+- **Test Results are not modified**: your previous ✅ / ❌ history is preserved intact after debugging
 
 > 💡 **Tip:** Custom arguments set via **✏️ Edit Args** apply equally to both `▶ Run` and `🐞 Debug` modes.
 
@@ -55,7 +58,7 @@ Click **🐞** next to any item to launch a full VS Code debug session:
 
 Click **✏️** to open the **Edit Args** dialog:
 
-- Enter extra Behave arguments (e.g. `--tags=@wip`, `-D env=staging`)
+- Enter extra Behave arguments (e.g. `--tags=@wip`, `-D env=staging`) or `pytest-bdd` arguments (e.g. `-k smoke`, `-m "not slow"`)
 - Choose **Save to Workspace** to persist them in `settings.json`, or **Just for this session** to apply them to subsequent runs in the current VS Code session
 - Updated args are applied automatically to every subsequent `▶ Run` **and** `🐞 Debug` execution until changed or cleared
 

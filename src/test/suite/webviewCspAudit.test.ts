@@ -240,7 +240,8 @@ suite('Webview Content Security Policy Audit Suite', () => {
             const csp = extractCspContent(html);
             assert.ok(!csp.includes('unsafe-eval'), 'Hostile cspSource must not inject unsafe-eval');
             assert.ok(!csp.includes('evil.example'), 'Hostile cspSource directives after semicolon must be stripped');
-            assert.ok(csp.includes('img-src vscode-webview://safe data:'));
+            assert.ok(csp.includes('img-src vscode-webview://safe;'));
+            assert.ok(!csp.includes('img-src vscode-webview://safe data:'), 'Execution Inspector must not allow unused data: images');
             assert.strictEqual(extractScriptTags(html).length, 1, 'Injected </script><script> must not create an extra script tag');
             assert.ok(!html.includes('<script>alert("xss")</script>'));
             assert.ok(!html.includes('<img src=x onerror=alert(1)>'));

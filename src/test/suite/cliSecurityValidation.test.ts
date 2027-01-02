@@ -19,7 +19,8 @@ import {
 import {
     escapeMarkdownTableCell,
     formatAntiPatternsAsMarkdown,
-    formatAntiPatternsAsSarif
+    formatAntiPatternsAsSarif,
+    formatSafeMarkdownTableCodeCell
 } from '../../cli/sarif';
 import type { AntiPattern } from '../../antiPatternEngine';
 import type { ProjectHealthMetrics } from '../../healthMetricsTypes';
@@ -395,5 +396,57 @@ suite('CLI Security, Path Validation, Symlink & Report Sanitization Suite', () =
         const cliJsonRes = runCli(['analyze', '--json', '--fail-on', 'none'], ws);
         assert.strictEqual(cliJsonRes.status, 0, `stderr=${cliJsonRes.stderr}`);
         assert.strictEqual(cliJsonRes.stdout.includes('ghp_1234567890'), false, 'CLI JSON output must redact tokens');
+
+        // Additional redaction & CommonMark injection hardening checks
+        const extraSecrets = redactSensitiveCliText(
+            [
+                'token=OpaqueTok999',
+                'db_password=CompoundSecret888',
+                'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.StandaloneJwtSig777',
+                'Cookie: session_id=CookieVal666; csrf=CsrfVal555',
+                'Authorization: ApiKey RawApiKey444',
+                'bare=/home/alice'
+            ].join(' | ')
+        );
+        assert.strictEqual(extraSecrets.includes('OpaqueTok999'), false, 'Plain token= must be redacted');
+        assert.strictEqual(extraSecrets.includes('CompoundSecret888'), false, 'Compound db_password= must be redacted');
+        assert.strictEqual(extraSecrets.includes('StandaloneJwtSig777'), false, 'Standalone JWT must be redacted');
+        assert.strictEqual(extraSecrets.includes('CookieVal666'), false, 'Cookie header must be redacted');
+        assert.strictEqual(extraSecrets.includes('RawApiKey444'), false, 'Non-Bearer Authorization header must be redacted');
+        assert.strictEqual(extraSecrets.includes('/home/alice'), false, 'Bare home directory without trailing slash must be redacted');
+
+        const linkInjectedCell = escapeMarkdownTableCell('![beacon](https://evil.example/p.png) [click](https://phish.example)');
+        assert.ok(linkInjectedCell.includes('\\[beacon\\]'), 'Markdown image brackets must be escaped');
+        assert.ok(linkInjectedCell.includes('\\[click\\]'), 'Markdown link brackets must be escaped');
+
+        const backtickFindings: AntiPattern[] = [
+            {
+                id: 'undefined-step',
+                title: 'Undefined Step',
+                category: 'Correctness',
+                severity: 'warning',
+                explanation: 'See [click](https://evil.example)',
+                rationale: 'Keep reports inert',
+                suggestedFix: 'Fix',
+                affectedFiles: ['features/a`b.feature'],
+                affectedItems: [
+                    {
+                        label: 'Given step',
+                        description: 'Contains ![img](https://evil.example/x.png)',
+                        uri: path.join(ws, 'features', 'a`b.feature'),
+                        line: 2,
+                        scopeType: 'step',
+                        scopeValue: 'x'
+                    }
+                ]
+            }
+        ];
+        const backtickMd = formatAntiPatternsAsMarkdown(backtickFindings, createMinimalMetrics(), ws);
+        assert.ok(backtickMd.includes('``features/a`b.feature:2``'), 'Backtick filename must use a multi-backtick CommonMark code span');
+        assert.ok(backtickMd.includes('\\[img\\]'), 'Markdown image injection in findings details must be escaped');
+
+        // Backslashes must be escaped before pipes so `\|` cannot unescape a table separator
+        const backslashPipeCell = formatSafeMarkdownTableCodeCell('a\\|b');
+        assert.strictEqual(backslashPipeCell, '`a\\\\\\|b`', 'Backslash before pipe must be escaped before escaping pipe');
     });
 });

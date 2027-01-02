@@ -55,6 +55,7 @@ export interface BootstrapComponents {
     eventBus: TypedWorkspaceEventBus;
     discoveryService: { setupWatchers: () => vscode.Disposable[] };
     featureDiscoveryService: { setupWatchers: () => vscode.Disposable[] };
+    pytestBddDiscovery?: { setupWatchers: () => vscode.Disposable[] };
 }
 
 function safeDisposeItem(item: vscode.Disposable | undefined | null): void {
@@ -440,6 +441,18 @@ export class DeferredBootstrap implements vscode.Disposable {
             const featureWatchers = this.components.featureDiscoveryService.setupWatchers() || [];
             for (const w of featureWatchers) {
                 this.registerSubscription(w, token);
+            }
+
+            if (this.isInactive(token)) {
+                cap.state = 'cancelled';
+                return;
+            }
+
+            if (this.components.pytestBddDiscovery) {
+                const pytestWatchers = this.components.pytestBddDiscovery.setupWatchers() || [];
+                for (const w of pytestWatchers) {
+                    this.registerSubscription(w, token);
+                }
             }
 
             if (!this.isInactive(token)) {

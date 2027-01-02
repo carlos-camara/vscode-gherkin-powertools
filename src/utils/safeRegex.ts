@@ -77,27 +77,39 @@ export interface SafeRegexExecOptions {
 }
 
 // ---------------------------------------------------------------------------
-// Compact ASCII + non-ASCII Character Set (128-bit bitset + nonAscii boolean)
+// Compact ASCII + non-ASCII Character Set (128-bit bitset + 4-bit disjoint non-ASCII partition)
 // ---------------------------------------------------------------------------
+
+const NON_ASCII_DIGIT = 1 << 0; // non-ASCII \p{Nd}
+const NON_ASCII_WORD_NON_DIGIT = 1 << 1; // non-ASCII [\p{L}\p{N}] minus \p{Nd}
+const NON_ASCII_SPACE = 1 << 2; // non-ASCII \s
+const NON_ASCII_OTHER = 1 << 3; // non-ASCII punctuation, symbols, marks, etc.
+const NON_ASCII_ALL = NON_ASCII_DIGIT | NON_ASCII_WORD_NON_DIGIT | NON_ASCII_SPACE | NON_ASCII_OTHER;
 
 interface CharSet {
     w0: number; // 0..31
     w1: number; // 32..63
     w2: number; // 64..95
     w3: number; // 96..127
-    nonAscii: boolean;
+    nonAsciiMask: number;
 }
 
 function emptySet(): CharSet {
-    return { w0: 0, w1: 0, w2: 0, w3: 0, nonAscii: false };
+    return { w0: 0, w1: 0, w2: 0, w3: 0, nonAsciiMask: 0 };
 }
 
 function fullSet(): CharSet {
-    return { w0: 0xffffffff >>> 0, w1: 0xffffffff >>> 0, w2: 0xffffffff >>> 0, w3: 0xffffffff >>> 0, nonAscii: true };
+    return {
+        w0: 0xffffffff >>> 0,
+        w1: 0xffffffff >>> 0,
+        w2: 0xffffffff >>> 0,
+        w3: 0xffffffff >>> 0,
+        nonAsciiMask: NON_ASCII_ALL
+    };
 }
 
 function cloneSet(s: CharSet): CharSet {
-    return { w0: s.w0, w1: s.w1, w2: s.w2, w3: s.w3, nonAscii: s.nonAscii };
+    return { w0: s.w0, w1: s.w1, w2: s.w2, w3: s.w3, nonAsciiMask: s.nonAsciiMask };
 }
 
 function addCode(s: CharSet, code: number, ignoreCase: boolean): void {
@@ -105,7 +117,7 @@ function addCode(s: CharSet, code: number, ignoreCase: boolean): void {
         return;
     }
     if (code >= 128) {
-        s.nonAscii = true;
+        s.nonAsciiMask = NON_ASCII_ALL;
         return;
     }
     setBit(s, code);
@@ -138,7 +150,7 @@ function addRange(s: CharSet, start: number, end: number, ignoreCase: boolean): 
         addCode(s, c, ignoreCase);
     }
     if (hi >= 128) {
-        s.nonAscii = true;
+        s.nonAsciiMask = NON_ASCII_ALL;
     }
 }
 
@@ -147,9 +159,7 @@ function unionInto(target: CharSet, source: CharSet): void {
     target.w1 = (target.w1 | source.w1) >>> 0;
     target.w2 = (target.w2 | source.w2) >>> 0;
     target.w3 = (target.w3 | source.w3) >>> 0;
-    if (source.nonAscii) {
-        target.nonAscii = true;
-    }
+    target.nonAsciiMask = (target.nonAsciiMask | source.nonAsciiMask) & NON_ASCII_ALL;
 }
 
 function invertSet(s: CharSet): CharSet {
@@ -158,12 +168,12 @@ function invertSet(s: CharSet): CharSet {
         w1: (~s.w1) >>> 0,
         w2: (~s.w2) >>> 0,
         w3: (~s.w3) >>> 0,
-        nonAscii: !s.nonAscii
+        nonAsciiMask: (~s.nonAsciiMask) & NON_ASCII_ALL
     };
 }
 
 function setsOverlap(a: CharSet, b: CharSet): boolean {
-    if (a.nonAscii && b.nonAscii) {
+    if ((a.nonAsciiMask & b.nonAsciiMask) !== 0) {
         return true;
     }
     return ((a.w0 & b.w0) | (a.w1 & b.w1) | (a.w2 & b.w2) | (a.w3 & b.w3)) !== 0;
@@ -181,7 +191,7 @@ function setSizeAscii(s: CharSet): number {
 }
 
 function isEmptySet(s: CharSet): boolean {
-    return s.w0 === 0 && s.w1 === 0 && s.w2 === 0 && s.w3 === 0 && !s.nonAscii;
+    return s.w0 === 0 && s.w1 === 0 && s.w2 === 0 && s.w3 === 0 && s.nonAsciiMask === 0;
 }
 
 function digitSet(): CharSet {
@@ -204,8 +214,39 @@ function spaceSet(): CharSet {
     for (const c of [9, 10, 11, 12, 13, 32]) {
         addCode(s, c, false);
     }
-    s.nonAscii = true; // Unicode whitespace
+    s.nonAsciiMask = NON_ASCII_SPACE; // Unicode whitespace
     return s;
+}
+
+function unicodePropertyClassSet(propName: string, negated: boolean): CharSet {
+    let base: CharSet;
+    switch (propName) {
+        case 'L':
+        case 'Letter': {
+            base = emptySet();
+            addRange(base, 65, 90, false);
+            addRange(base, 97, 122, false);
+            base.nonAsciiMask = NON_ASCII_WORD_NON_DIGIT;
+            break;
+        }
+        case 'N':
+        case 'Number': {
+            base = emptySet();
+            addRange(base, 48, 57, false);
+            base.nonAsciiMask = NON_ASCII_DIGIT | NON_ASCII_WORD_NON_DIGIT;
+            break;
+        }
+        case 'Nd':
+        case 'Decimal_Number': {
+            base = emptySet();
+            addRange(base, 48, 57, false);
+            base.nonAsciiMask = NON_ASCII_DIGIT;
+            break;
+        }
+        default:
+            return fullSet();
+    }
+    return negated ? invertSet(base) : base;
 }
 
 function dotSet(): CharSet {
@@ -437,6 +478,16 @@ class RegexParser {
                     prevCode = null;
                     continue;
                 }
+                if ((next === 'p' || next === 'P') && this.src[this.pos + 2] === '{') {
+                    const close = this.src.indexOf('}', this.pos + 3);
+                    if (close !== -1) {
+                        const propName = this.src.slice(this.pos + 3, close);
+                        this.pos = close + 1;
+                        unionInto(set, unicodePropertyClassSet(propName, next === 'P'));
+                        prevCode = null;
+                        continue;
+                    }
+                }
                 const code = this.readCharClassSingleCode();
                 if (code !== null) {
                     addCode(set, code, this.ignoreCase);
@@ -534,13 +585,19 @@ class RegexParser {
             }
         }
         if (esc === 'p' || esc === 'P') {
+            let propName = '';
             if (this.src[this.pos] === '{') {
                 const close = this.src.indexOf('}', this.pos + 1);
                 if (close !== -1) {
+                    propName = this.src.slice(this.pos + 1, close);
                     this.pos = close + 1;
                 }
             }
-            return { kind: 'charClass', chars: fullSet(), isDot: false };
+            return {
+                kind: 'charClass',
+                chars: propName ? unicodePropertyClassSet(propName, esc === 'P') : fullSet(),
+                isDot: false
+            };
         }
         if ('dDwWsS'.includes(esc)) {
             return { kind: 'charClass', chars: escapeClassSet(esc, this.ignoreCase) || fullSet(), isDot: false };
@@ -1050,7 +1107,7 @@ function checkAstSafety(
                     const nextSummary = summarizeNode(nextNode);
                     if (nextNode.kind === 'quantifier' && nextNode.max === Infinity) {
                         const nextBodySummary = summarizeNode(nextNode.body);
-                        if (setsOverlap(curSummary.allChars, nextBodySummary.allChars)) {
+                        if (nextBodySummary.canMatchEmpty || setsOverlap(curSummary.lastSet, nextBodySummary.firstSet)) {
                             return {
                                 code: 'adjacent_overlapping_quantifiers',
                                 message: 'Adjacent overlapping unbounded quantifiers can cause polynomial backtracking on non-matching input.'

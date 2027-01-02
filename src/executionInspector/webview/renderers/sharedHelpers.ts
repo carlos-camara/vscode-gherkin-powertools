@@ -45,7 +45,12 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         mapViewMode: initialUi.mapViewMode || 'auto',
         mapSort: initialUi.mapSort || 'default',
         featureSort: initialUi.featureSort || 'default',
-        collapsedSections: { map: false, failed: false, features: false, perf: false },
+        collapsedSections: {
+            map: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.map),
+            failed: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.failed),
+            features: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.features),
+            perf: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.perf)
+        },
         tagsExpanded: false,
         siblingsExpanded: false,
         mapPage: 1,
@@ -91,6 +96,12 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             mapViewMode: ui.mapViewMode,
             mapSort: ui.mapSort,
             featureSort: ui.featureSort,
+            collapsedSections: {
+                map: Boolean(ui.collapsedSections && ui.collapsedSections.map),
+                failed: Boolean(ui.collapsedSections && ui.collapsedSections.failed),
+                features: Boolean(ui.collapsedSections && ui.collapsedSections.features),
+                perf: Boolean(ui.collapsedSections && ui.collapsedSections.perf)
+            },
             failedSummaryView: ui.failedSummaryView,
             perfView: ui.perfView,
             timelineSearch: ui.timelineSearch,
@@ -112,6 +123,11 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         }
     }
     const requestedStepImpls = new Set();
+    const requestedScenarioDetails = new Set();
+    const requestedRunOutputs = new Set();
+    let activeRevision = (snapshot && typeof snapshot.revision === 'number' && Number.isInteger(snapshot.revision) && snapshot.revision >= 1)
+        ? snapshot.revision
+        : 1;
     let liveClockInterval = null;
     let resizeDebounceTimer = null;
     let lastRenderedTab = null;
@@ -296,6 +312,15 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return status === 'failed' || status === 'errored' || status === 'undefined' || status === 'ambiguous';
     }
 
+    function getScenarioFreshness(run, sc) {
+        if (!sc) { return null; }
+        if (sc.sourceFreshness) { return sc.sourceFreshness; }
+        if (run && run.sourceFreshnessByUri && sc.featureUri && Object.prototype.hasOwnProperty.call(run.sourceFreshnessByUri, sc.featureUri)) {
+            return run.sourceFreshnessByUri[sc.featureUri];
+        }
+        return null;
+    }
+
     function formatScenarioTitle(sc) {
         if (!sc || typeof sc !== 'object') { return 'Unnamed Scenario'; }
         const cleanName = typeof sc.scenarioName === 'string'
@@ -321,9 +346,19 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return filtered.join('\\n').trim() || str;
     }
 
+    function isVisualDiffGuideLine(line) {
+        const trimmed = String(line || '').trim();
+        return !trimmed || /^(?:\\?\\s*[\\^~+\\-\\s]+|[\\^~+\\-=?|]+(?:\\s+[\\^~+\\-=?|]+)*)$/.test(trimmed);
+    }
+
     function extractErrorHeadline(sc) {
         const failedStep = sc.steps ? sc.steps.find(st => isFail(st.status)) : null;
-        const err = (failedStep && failedStep.error) || sc.error;
+        const origin = sc.failureOrigin || (sc.error && sc.error.failureOrigin);
+        const preferScenarioError = Boolean(
+            sc.error &&
+            (origin === 'setup' || origin === 'teardown' || origin === 'collection' || !failedStep)
+        );
+        const err = preferScenarioError ? sc.error : ((failedStep && failedStep.error) || sc.error);
         if (!err) { return 'Execution failed'; }
         const pickFromText = (text) => {
             if (!text) { return null; }
@@ -331,7 +366,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 .split(/\\r?\\n/)
                 .map(l => l.trim())
                 .filter(Boolean)
-                .filter(l => !/^Step:\\s*/i.test(l) && !/^USING RUNNER:\\s*/i.test(l));
+                .filter(l => !/^Step:\\s*/i.test(l) && !/^USING RUNNER:\\s*/i.test(l))
+                .filter(l => !isVisualDiffGuideLine(l));
             if (!lines.length) { return null; }
             const parseIdx = lines.findIndex(l => /^ParserError:\\s*Failed to parse\\s+"([^"]+)"/i.test(l));
             if (parseIdx !== -1) {
@@ -357,12 +393,12 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 const tailStart = lastFrameIdx >= 0 ? lastFrameIdx + 1 : 0;
                 for (let i = tailStart; i < lines.length; i++) {
                     const line = lines[i];
-                    if (/^Traceback \\(most recent call last\\):/i.test(line) || /^File\\s+"/.test(line) || /^[~^]+$/.test(line)) {
+                    if (/^Traceback \\(most recent call last\\):/i.test(line) || /^File\\s+"/.test(line) || isVisualDiffGuideLine(line)) {
                         continue;
                     }
                     if (/^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\\b\\s*(?::|$)|ASSERT FAILED:)/i.test(line)) {
                         const bareHeader = /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\\s*:\\s*$/i.test(line);
-                        if (bareHeader && i + 1 < lines.length && !/^[~^]+$/.test(lines[i + 1])) {
+                        if (bareHeader && i + 1 < lines.length && !isVisualDiffGuideLine(lines[i + 1])) {
                             return shortenErrPaths(line + ' ' + lines[i + 1]);
                         }
                         return shortenErrPaths(line);
@@ -370,9 +406,32 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 }
                 for (let i = lines.length - 1; i >= 0; i--) {
                     const line = lines[i];
-                    if (!/^Traceback \\(most recent call last\\):/i.test(line) && !/^File\\s+"/.test(line) && !/^[~^]+$/.test(line)) {
+                    if (!/^Traceback \\(most recent call last\\):/i.test(line) && !/^File\\s+"/.test(line) && !isVisualDiffGuideLine(line)) {
                         return shortenErrPaths(line);
                     }
+                }
+            }
+            const eBlocks = [];
+            let currentEBlock = [];
+            for (const line of lines) {
+                const match = /^E(?:\\s+(.*))?$/.exec(line);
+                if (match) {
+                    const content = (match[1] || '').trim();
+                    if (content && !isVisualDiffGuideLine(content)) {
+                        currentEBlock.push(content);
+                    }
+                } else if (currentEBlock.length > 0) {
+                    eBlocks.push(currentEBlock);
+                    currentEBlock = [];
+                }
+            }
+            if (currentEBlock.length > 0) {
+                eBlocks.push(currentEBlock);
+            }
+            if (eBlocks.length > 0) {
+                const lastBlock = eBlocks[eBlocks.length - 1];
+                if (lastBlock.length > 0) {
+                    return shortenErrPaths(lastBlock[0]);
                 }
             }
             const nonFrame = lines.find(l => !/^File\\s+"/.test(l) && !/^at\\s+/.test(l) && !/^Traceback\\b/i.test(l));
@@ -437,7 +496,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         let best = null;
         let bestDur = -1;
         for (const sc of list) {
-            if (sc.steps && sc.steps.length > 0) {
+            const hasSteps = (sc.steps && sc.steps.length > 0) || (typeof sc.stepCount === 'number' && sc.stepCount > 0);
+            if (hasSteps) {
                 const dur = typeof sc.durationMs === 'number' ? sc.durationMs : -1;
                 if (!best || dur > bestDur) {
                     best = sc;
@@ -575,6 +635,26 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return 'Timing unavailable';
     }
 
+    function outcomeAnnotationLabel(annotation) {
+        if (annotation === 'xfail') { return 'XFAIL'; }
+        if (annotation === 'xpass') { return 'XPASS'; }
+        if (annotation === 'strict_xpass') { return 'Strict XPASS'; }
+        if (annotation === 'deselected') { return 'Deselected'; }
+        if (annotation === 'interrupted') { return 'Interrupted'; }
+        return '';
+    }
+
+    function failureOriginLabel(origin, phase) {
+        const eff = origin || (phase === 'setup' ? 'setup' : (phase === 'teardown' ? 'teardown' : (phase === 'collection' ? 'collection' : '')));
+        if (eff === 'setup') { return 'Setup / Fixture Error'; }
+        if (eff === 'teardown') { return 'Teardown Error'; }
+        if (eff === 'scenario_body') { return 'Scenario Body Failure'; }
+        if (eff === 'collection') { return 'Collection Error'; }
+        if (eff === 'process') { return 'Process Error'; }
+        if (eff === 'step') { return 'Step Failure'; }
+        return '';
+    }
+
     function getActiveOutlineView(run, selected) {
         if (!run || !selected || !selected.isOutlineExample) { return null; }
         const outlineKey = run.outlineKeyByScenarioId && run.outlineKeyByScenarioId[selected.id];
@@ -591,7 +671,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const paramFilter = (!opts || !opts.skipParamFilter) && ui.outlineParamFilter && ui.outlineParamFilter.param
             ? ui.outlineParamFilter
             : null;
-        const paramFilterValNorm = paramFilter ? String(paramFilter.value || '').trim().toLowerCase() : '';
+        const paramFilterExactVal = paramFilter ? String(paramFilter.value ?? '') : '';
         const syntheticBlocks = paramFilter ? new Set() : null;
         const paramColMap = paramFilter ? new Map() : null;
         if (paramFilter) {
@@ -630,13 +710,20 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 }
                 if (paramFilter) {
                     const read = readOutlineEntryParamValue({ block, row }, paramFilter.param, syntheticBlocks, paramColMap);
-                    if (read.state !== 'present' || read.value.trim().toLowerCase() !== paramFilterValNorm) {
+                    if (read.state !== 'present' || read.value !== paramFilterExactVal) {
                         continue;
                     }
                 }
                 if (q) {
                     const rowVals = Array.isArray(row.values) ? row.values.join(' ') : '';
-                    const hay = (block.groupName + ' ' + row.status + ' ' + (row.line ? 'L' + row.line : '') + ' ' + rowVals).toLowerCase();
+                    const hay = (
+                        block.groupName + ' ' +
+                        row.status + ' ' +
+                        (row.line ? 'L' + row.line : '') + ' ' +
+                        rowVals + ' ' +
+                        (row.customParameterId || '') + ' ' +
+                        (row.bindingName || '')
+                    ).toLowerCase();
                     if (!hay.includes(q)) { continue; }
                 }
                 entries.push({
@@ -663,13 +750,13 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             return { state: 'missing', value: '' };
         }
         const row = entry.row;
+        const rowCols = Array.isArray(row.columns) && row.columns.length > 0 ? row.columns : null;
+        const blockCols = Array.isArray(entry.block && entry.block.columns) ? entry.block.columns : [];
         let colIdx = -1;
-        if (blockColIdxMap && blockColIdxMap.has(entry.block)) {
+        if (blockColIdxMap && blockColIdxMap.has(entry.block) && (!rowCols || rowCols.length === blockCols.length)) {
             colIdx = blockColIdxMap.get(entry.block);
         } else {
-            const cols = Array.isArray(row.columns) && row.columns.length > 0
-                ? row.columns
-                : (Array.isArray(entry.block && entry.block.columns) ? entry.block.columns : []);
+            const cols = rowCols || blockCols;
             for (let i = 0; i < cols.length; i++) {
                 if (typeof cols[i] === 'string' && cols[i].trim() === paramName) {
                     colIdx = i;
@@ -830,9 +917,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             else if (isFail(st)) { bucket.failedTotal++; }
             else if (st === 'skipped') { bucket.skipped++; }
             else if (st === 'not_executed') { bucket.notExecuted++; }
-            else if (st === 'unknown') { bucket.unknown++; }
             else if (st === 'cancelled') { bucket.cancelled++; }
-            else { bucket.other++; }
+            else if (st === 'pending' || st === 'running') { bucket.other++; }
+            else { bucket.unknown++; }
         }
 
         const buckets = Array.from(bucketMap.values())
@@ -863,7 +950,10 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         };
     }
 
+    let outlineParamBucketValues = [];
+
     function renderOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter) {
+        outlineParamBucketValues = [];
         const insights = computeClientOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter);
         if (insights.unfilteredTotalRows === 0) { return ''; }
 
@@ -911,12 +1001,13 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
         const chipsHtml = visibleBuckets.length > 0
             ? '<div class="outline-param-grid" role="group" aria-label="' + escAttr('Observed counts by ' + insights.selectedParameter) + '">' +
-                visibleBuckets.map(b => {
+                visibleBuckets.map((b, bIdx) => {
+                    outlineParamBucketValues.push(b.value);
                     const bNorm = b.value.trim().toLowerCase();
                     const isActive = Boolean(
                         (ui.outlineParamFilter &&
                             ui.outlineParamFilter.param === insights.selectedParameter &&
-                            ui.outlineParamFilter.value.trim().toLowerCase() === bNorm) ||
+                            ui.outlineParamFilter.value === b.value) ||
                         (!ui.outlineParamFilter && activeSearchNorm && activeSearchNorm === bNorm)
                     );
                     const countBits = [];
@@ -946,8 +1037,11 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         (b.cancelled > 0 ? ', ' + b.cancelled + ' cancelled' : '') +
                         rateStr + (b.isSmallSample ? '; small sample' : '') + ')'
                     );
+                    const paramValueAttr = b.value.length <= 200
+                        ? ('data-param-value="' + escAttr(b.value) + '"')
+                        : ('data-param-idx="' + bIdx + '"');
                     return '<button type="button" class="outline-param-chip' + (b.failedTotal > 0 ? ' has-failures' : '') + (isActive ? ' active' : '') + '" ' +
-                        'data-action="outline-param-filter-value" data-param-name="' + escAttr(insights.selectedParameter) + '" data-param-value="' + escAttr(b.value) + '" ' +
+                        'data-action="outline-param-filter-value" data-param-name="' + escAttr(insights.selectedParameter) + '" ' + paramValueAttr + ' ' +
                         'aria-pressed="' + (isActive ? 'true' : 'false') + '" title="' + escAttr(chipTitle) + '">' +
                         '<div class="outline-param-card-top">' +
                             '<span class="outline-param-val">' + esc(formatBoundedCellText(b.value, 36)) + '</span>' +
@@ -1072,10 +1166,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         let outlineMedianDurMs = null;
         if (allOutlineDurs.length >= 3) {
             allOutlineDurs.sort((a, b) => a - b);
-            const mid = Math.floor(allOutlineDurs.length / 2);
-            outlineMedianDurMs = allOutlineDurs.length % 2 === 1
-                ? allOutlineDurs[mid]
-                : (allOutlineDurs[mid - 1] + allOutlineDurs[mid]) / 2;
+            const p50Idx = Math.max(0, Math.min(allOutlineDurs.length - 1, Math.ceil(0.5 * allOutlineDurs.length) - 1));
+            outlineMedianDurMs = allOutlineDurs[p50Idx];
             const maxOutlineDur = allOutlineDurs[allOutlineDurs.length - 1];
             const candidateThreshold = Math.max(20, outlineMedianDurMs * 2);
             if (maxOutlineDur >= candidateThreshold) {
@@ -1084,7 +1176,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         }
         const actionsColWidth = outlineFailedCount > 0 ? 142 : 112;
 
-        const statusScopeEntries = getFilteredOutlineEntries(view, outlineKey, { skipStatusFilter: true });
+        const statusScopeEntries = (ui.outlineStatusFilter && ui.outlineStatusFilter !== 'all')
+            ? getFilteredOutlineEntries(view, outlineKey, { skipStatusFilter: true })
+            : filteredEntries;
         const outlineStatusCounts = {
             all: 0,
             passed: 0,
@@ -1119,7 +1213,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const controlsHtml = (view.totalRows > 10 || hasOutlineFilter || hasMixedStatus)
             ? '<div class="outline-toolbar">' +
                 '<div class="outline-toolbar-left">' +
-                    '<span class="search-wrap" style="min-width:210px;max-width:300px;">' +
+                    '<span class="search-wrap outline-search-wrap">' +
                         '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
                         '<input class="search-input" type="search" placeholder="Filter rows or cell values..." value="' + esc(ui.outlineSearch) + '" data-action="outline-search" aria-label="Filter Scenario Outline rows"/>' +
                         (ui.outlineSearch
@@ -1227,9 +1321,10 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     }
                     const cellsHtml = block.columns.map((_, colIdx) => {
                         const rawVal = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
-                        const displayVal = formatBoundedCellText(rawVal, maxCellChars);
-                        const titleVal = formatBoundedTooltip(rawVal);
-                        return '<td><span class="outline-cell-val" title="' + escAttr(titleVal) + '">' + esc(displayVal) + '</span></td>';
+                        const isEmptyCell = rawVal === '' && !(row.missingColumnIndices && row.missingColumnIndices.includes(colIdx));
+                        const displayVal = isEmptyCell ? '(empty)' : formatBoundedCellText(rawVal, maxCellChars);
+                        const titleVal = isEmptyCell ? 'Empty cell value' : formatBoundedTooltip(rawVal);
+                        return '<td><span class="outline-cell-val"' + (isEmptyCell ? ' style="color:var(--ei-muted);font-style:italic;"' : '') + ' title="' + escAttr(titleVal) + '">' + esc(displayVal) + '</span></td>';
                     }).join('');
                     const safeRowLine = safeLine(row.line, 1);
                     const rowCanNav = Boolean(row.canNavigate && hasSafeFeatureUri);
@@ -1262,12 +1357,24 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     const durTitleAttr = isSlowRow && outlineMedianDurMs !== null
                         ? (' title="' + escAttr('Slower than outline median (' + fmtMs(outlineMedianDurMs) + ')') + '"')
                         : '';
+                    const rowAnnLabel = outcomeAnnotationLabel(row.outcomeAnnotation);
+                    const rowVariantBadge = row.customParameterId
+                        ? '<span class="meta-pill" style="padding:0 5px;font-size:9.5px;margin-left:4px;" title="' + escAttr(row.runtimeNodeId || row.customParameterId) + '">[' + esc(formatBoundedCellText(row.customParameterId, 24)) + ']</span>'
+                        : (row.bindingName && view.hasMultipleBindings
+                            ? '<span class="meta-pill" style="padding:0 5px;font-size:9.5px;margin-left:4px;" title="' + escAttr(row.runtimeNodeId || row.bindingName) + '">' + esc(formatBoundedCellText(row.bindingName, 24)) + '</span>'
+                            : '');
+                    const rowBindingSub = (row.customParameterId && row.bindingName && view.hasMultipleBindings)
+                        ? '<div style="font-size:10px;color:var(--ei-muted);margin-top:2px;">' + esc(formatBoundedCellText(row.bindingName, 32)) + '</div>'
+                        : '';
                     return '<tr class="outline-row' + (isSel ? ' selected' : '') + (rowFailed ? ' is-failed' : '') + '" role="row" tabindex="' + (isTabStop ? '0' : '-1') + '" ' +
                         'data-action="open-timeline-scenario" data-outline-nav-row="1" data-row-key="' + escAttr(entry.rowKey) + '" ' +
                         'data-scenario-id="' + escAttr(row.scenarioId) + '" data-outline-index="' + filteredIndex + '" ' +
                         'aria-rowindex="' + (filteredIndex + 2) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
-                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(row.scenarioId) + '" title="Inspect step timeline for row #' + (entry.rowIdx + 1) + '">#' + (entry.rowIdx + 1) + (typeof row.line === 'number' && Number.isFinite(row.line) && row.line > 0 ? ' · L' + safeRowLine : '') + '</button></td>' +
-                        '<td><span class="meta-pill status-' + safeCssToken(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
+                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(row.scenarioId) + '" title="' + escAttr('Inspect step timeline for row #' + (entry.rowIdx + 1) + (row.runtimeNodeId ? ' (' + row.runtimeNodeId + ')' : '')) + '">#' + (entry.rowIdx + 1) + (typeof row.line === 'number' && Number.isFinite(row.line) && row.line > 0 ? ' · L' + safeRowLine : '') + '</button>' + rowBindingSub + '</td>' +
+                        '<td><span class="meta-pill status-' + safeCssToken(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span>' +
+                            (rowAnnLabel ? ' <span class="meta-pill" style="padding:0 5px;font-size:9.5px;">' + esc(rowAnnLabel) + '</span>' : '') +
+                            rowVariantBadge +
+                        '</td>' +
                         cellsHtml +
                         '<td class="outline-dur' + (isSlowRow ? ' is-slow' : '') + '"' + durTitleAttr + '>' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
                         '<td class="outline-actions-cell"><div class="outline-row-actions">' +
@@ -1345,7 +1452,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const stripSummary = failedSiblings.length > 0
             ? ('Outline Examples (' + siblings.length + ' · ' + failedSiblings.length + ' failed):')
             : ('Outline Examples (' + siblings.length + '):');
-        return '<div class="sibling-strip" aria-label="Scenario Outline examples">' +
+        return '<div class="sibling-strip" role="region" aria-label="Scenario Outline examples">' +
             '<span style="font-size:11px;color:var(--ei-muted);margin-right:4px;">' + esc(stripSummary) + '</span>' +
             visible.map(sib =>
                 '<button type="button" class="sibling-pill ' + safeCssToken(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
@@ -1491,7 +1598,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 }
                 statusPill = '<button type="button" class="meta-pill clickable status-' + safeCssToken(run.status) + '"' + targetAction + ' title="' + escAttr(statusTooltip) + '" aria-label="' + escAttr(statusTooltip) + '">' + statusInner + '</button>';
             } else {
-                statusPill = '<span class="meta-pill status-' + safeCssToken(run.status) + '" title="' + escAttr('Execution status: ' + statusText) + '" aria-label="Execution status: ' + escAttr(statusText) + '">' + statusInner + '</span>';
+                statusPill = '<span class="meta-pill status-' + safeCssToken(run.status) + '" role="status" title="' + escAttr('Execution status: ' + statusText) + '" aria-label="Execution status: ' + escAttr(statusText) + '">' + statusInner + '</span>';
             }
         }
 
@@ -1510,7 +1617,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
                         const safeItemRunName = (typeof r.name === 'string' && r.name.trim()) ? r.name.trim() : ('Run #' + r.sequenceNumber);
                         return '<button type="button" role="option" tabindex="' + (isSel ? '0' : '-1') + '" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '" title="' + escAttr(formatBoundedTooltip('#' + r.sequenceNumber + ' ' + safeItemRunName + ' (' + runStatusLabel(r.status) + ')')) + '">' +
-                            '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:2px;" title="' + escAttr(runStatusLabel(r.status)) + '" aria-label="Status: ' + escAttr(runStatusLabel(r.status)) + '">' + statusSymbol(r.status) + '</span>' +
+                            '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:2px;" role="img" aria-label="Status: ' + escAttr(runStatusLabel(r.status)) + '">' + statusSymbol(r.status) + '</span>' +
                             '<span class="run-picker-item-body">' +
                                 '<span class="run-picker-item-top">' +
                                     '<span style="color:var(--ei-muted);flex-shrink:0;">#' + r.sequenceNumber + '</span>' +
@@ -1536,7 +1643,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
             pickerHtml = '<div class="run-picker-wrap">' +
                 '<button id="run-picker-trigger" type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-controls="run-picker-listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" aria-label="' + escAttr('Select execution run: ' + triggerTitle) + '" title="' + escAttr(triggerTitle) + '">' +
-                    '<span class="run-dot ' + safeCssToken(run.status) + '" aria-hidden="true">' + statusSymbol(run.status) + '</span>' +
+                    '<span class="run-dot ' + safeCssToken(run.status) + '" role="img" aria-label="Status: ' + escAttr(runStatusLabel(run.status)) + '">' + statusSymbol(run.status) + '</span>' +
                     '<span class="run-picker-num">#' + run.sequenceNumber + '</span>' +
                     '<span class="run-picker-name">' + esc(formatBoundedCellText(safeActiveRunName, 64)) + '</span>' +
                     '<span class="run-picker-chevron">' + svgIcon('chevronDown', 12) + '</span>' +
@@ -1555,7 +1662,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             '<nav class="bar-center" aria-label="Inspector sections">' +
                 '<div class="segmented-control" role="tablist" aria-label="Execution Inspector views">' +
                     tabDef.map(t =>
-                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" tabindex="' + (activeTab === t.id ? '0' : '-1') + '" aria-controls="ei-main-slot" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
+                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" tabindex="' + (activeTab === t.id ? '0' : '-1') + '" aria-controls="ei-main-content" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
                             '<span>' + esc(t.label) + '</span>' +
                             (t.badge ? '<span class="seg-badge' + (t.isFail ? ' has-failures' : '') + '">' + esc(t.badge) + '</span>' : '') +
                         '</button>'

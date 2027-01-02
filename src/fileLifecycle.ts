@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { logger } from './logger';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 
 const MAX_DIRECTORY_SCAN_FILES = 5000;
 const MAX_DIRECTORY_SCAN_DEPTH = 32;
@@ -74,6 +75,16 @@ export interface FileLifecycleDependencies {
     readonly executionStore?: {
         removeWorkspaceFolder(folderUri: vscode.Uri): void;
     };
+    readonly pytestBddDiscovery?: {
+        cancelPendingUnderRoot?(rootUri: vscode.Uri): void;
+        handleFilesRenamed(files: ReadonlyArray<{ readonly oldUri: vscode.Uri; readonly newUri: vscode.Uri }>): Promise<unknown>;
+        handleFilesDeleted(files: ReadonlyArray<vscode.Uri>): Promise<unknown>;
+        handleFilesCreated(files: ReadonlyArray<vscode.Uri>): Promise<unknown>;
+        removeWorkspaceFolder(folderUri: vscode.Uri): void;
+    };
+    readonly pytestBddEditor?: {
+        removeWorkspaceFolder(folderUri: vscode.Uri): void;
+    };
     readonly eventBus: WorkspaceEventBus;
 }
 
@@ -88,23 +99,6 @@ function isEnvironmentFileName(uri: vscode.Uri): boolean {
     const lastSlash = pathPart.lastIndexOf('/');
     const baseName = lastSlash >= 0 ? pathPart.slice(lastSlash + 1) : pathPart;
     return baseName === 'environment.py';
-}
-
-function resolveWorkspaceRootForUri(uri: vscode.Uri): vscode.Uri | undefined {
-    const direct = vscode.workspace.getWorkspaceFolder(uri);
-    if (direct) {
-        return direct.uri;
-    }
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders || folders.length === 0) {
-        return undefined;
-    }
-    for (const folder of folders) {
-        if (ResourceIdentity.isUriUnderRoot(uri, folder.uri)) {
-            return folder.uri;
-        }
-    }
-    return undefined;
 }
 
 /**
@@ -137,6 +131,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             for (const uri of [...oldRoots, ...newRoots]) {
                 this.deps.discoveryService.cancelPendingUnderRoot(uri);
                 this.deps.featureDiscoveryService.cancelPendingUnderRoot(uri);
+                this.deps.pytestBddDiscovery?.cancelPendingUnderRoot?.(uri);
                 this.deps.astRepository.invalidateUnderRoot(uri);
                 this.deps.completionContextCache.removeWorkspaceFolder(uri);
             }
@@ -172,12 +167,18 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
                 stepDefinitionsChanged: stepsChanged
             });
 
-            // Phase 5: Update native TestController items atomically
-            await this.deps.testController.applyFileRenames(oldRoots, targets.featureUris);
-
-            // Phase 6: Notify passive listeners (Linter re-lint, AntiPatterns, ImpactCodeLens)
+            // Phase 5: Update pytest-bdd discovery & invalidate editor snapshots BEFORE
+            // re-parsing TestController items so routing sees post-rename bindings.
+            if (this.deps.pytestBddDiscovery && !this.disposed) {
+                await this.deps.pytestBddDiscovery.handleFilesRenamed(batch);
+            }
             if (!this.disposed) {
                 this.deps.eventBus.publish({ type: 'filesRenamed', files: batch });
+            }
+
+            // Phase 6: Update native TestController items atomically against fresh caches
+            if (!this.disposed) {
+                await this.deps.testController.applyFileRenames(oldRoots, targets.featureUris);
             }
         });
     }
@@ -195,6 +196,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             for (const uri of batch) {
                 this.deps.discoveryService.cancelPendingUnderRoot(uri);
                 this.deps.featureDiscoveryService.cancelPendingUnderRoot(uri);
+                this.deps.pytestBddDiscovery?.cancelPendingUnderRoot?.(uri);
                 this.deps.astRepository.invalidateUnderRoot(uri);
                 this.deps.completionContextCache.removeWorkspaceFolder(uri);
                 this.deps.linter.clearUnderRoot(uri);
@@ -214,6 +216,9 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
 
             // Phase 3: Atomically remove subtrees from WorkspaceGraph and re-resolve dependent steps
             await this.deps.workspaceGraph.removeSubtrees(batch, { stepDefinitionsChanged: stepsRemoved });
+            if (this.deps.pytestBddDiscovery && !this.disposed) {
+                await this.deps.pytestBddDiscovery.handleFilesDeleted(batch);
+            }
 
             // Phase 4: Notify passive listeners (Linter re-lint, AntiPatterns, ImpactCodeLens)
             if (!this.disposed) {
@@ -234,16 +239,42 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             for (const uri of batch) {
                 this.deps.discoveryService.cancelPendingUnderRoot(uri);
                 this.deps.featureDiscoveryService.cancelPendingUnderRoot(uri);
+                this.deps.pytestBddDiscovery?.cancelPendingUnderRoot?.(uri);
                 this.deps.astRepository.invalidateUnderRoot(uri);
             }
 
             const targets = await this.collectEligibleTargets(batch);
-            if (
-                this.disposed ||
-                (targets.featureUris.length === 0 &&
-                    targets.stepUris.length === 0 &&
-                    targets.environmentUris.length === 0)
-            ) {
+            if (this.deps.pytestBddDiscovery && !this.disposed) {
+                await this.deps.pytestBddDiscovery.handleFilesCreated(batch);
+            }
+            if (this.disposed) {
+                return;
+            }
+            const hasBehaveTargets =
+                targets.featureUris.length > 0 ||
+                targets.stepUris.length > 0 ||
+                targets.environmentUris.length > 0;
+            if (!hasBehaveTargets) {
+                // Still notify listeners (e.g. pytest-bdd editor/testController) when non-Behave
+                // Python modules or pytest configs are created outside Behave's steps/ glob.
+                const hasRelevantPytestFile = batch.some(u => {
+                    const p = (u.path || u.fsPath || '').toLowerCase();
+                    return (
+                        p.endsWith('.py') ||
+                        p.endsWith('/pyproject.toml') ||
+                        p.endsWith('/pytest.ini') ||
+                        p.endsWith('/.pytest.ini') ||
+                        p.endsWith('/setup.cfg') ||
+                        p.endsWith('/tox.ini')
+                    );
+                });
+                if (hasRelevantPytestFile && !this.disposed) {
+                    this.deps.eventBus.publish({
+                        type: 'filesCreated',
+                        files: batch,
+                        hasStepFiles: false
+                    });
+                }
                 return;
             }
 
@@ -310,6 +341,8 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
                 this.deps.linter.clearUnderRoot(folderUri);
                 this.deps.antiPatternDiagnostics.clearUnderRoot(folderUri);
                 this.deps.executionStore?.removeWorkspaceFolder(folderUri);
+                this.deps.pytestBddDiscovery?.removeWorkspaceFolder(folderUri);
+                this.deps.pytestBddEditor?.removeWorkspaceFolder(folderUri);
             }
 
             await this.deps.workspaceGraph.removeSubtrees(batch, { stepDefinitionsChanged: stepsRemoved });

@@ -266,4 +266,96 @@ suite('MetricsHistory Test Suite', () => {
         assert.ok(exported.includes('"main"'));
         assert.ok(exported.includes('"health": 80'));
     });
+
+    test('Supports Git branch names overlapping Object.prototype properties (constructor, toString) across serialize/reload and isolates corrupted series', async () => {
+        // 1. Reading prototype-overlapping branch names on empty storage must return [] (not inherited functions)
+        assert.deepStrictEqual(history.getSnapshots('constructor'), []);
+        assert.deepStrictEqual(history.getSnapshots('toString'), []);
+        assert.deepStrictEqual(await history.getSnapshotsAsync('constructor'), []);
+        assert.deepStrictEqual(await history.getSnapshotsAsync('toString'), []);
+
+        // 2. Write distinct metrics to constructor, toString, release/1.9.0, and main (normal branch)
+        const branchValues: Array<{ branch: string; health: number; maintain: number; complex: number }> = [
+            { branch: 'release/1.9.0', health: 91, maintain: 92, complex: 11 },
+            { branch: 'constructor', health: 74, maintain: 80, complex: 22 },
+            { branch: 'toString', health: 63, maintain: 70, complex: 33 },
+            { branch: 'main', health: 85, maintain: 88, complex: 15 }
+        ];
+
+        for (const entry of branchValues) {
+            setBranch(entry.branch);
+            const snaps = (history as any).applySnapshotForBranch(
+                createMockMetrics(entry.health, entry.maintain, entry.complex, 1),
+                entry.branch
+            );
+            assert.strictEqual(Array.isArray(snaps), true, `Expected snapshot array for ${entry.branch}`);
+            assert.strictEqual(snaps.length, 1);
+            assert.strictEqual(snaps[0].health, entry.health);
+        }
+
+        // 3. Serialize & reload persisted workspaceState into a brand-new MetricsHistory instance
+        const rawStored = mockState.get('gherkinPowerTools.historicalSnapshots');
+        assert.ok(rawStored, 'Expected persisted history payload');
+        const reloadedState = new Map<string, any>([
+            ['gherkinPowerTools.historicalSnapshots', JSON.parse(JSON.stringify(rawStored))]
+        ]);
+        const reloadedContext = {
+            workspaceState: {
+                get: (key: string, defaultValue?: any) => (reloadedState.has(key) ? reloadedState.get(key) : defaultValue),
+                update: (key: string, value: any) => reloadedState.set(key, value),
+                keys: () => Array.from(reloadedState.keys())
+            } as any
+        } as vscode.ExtensionContext;
+        const reloadedHistory = new MetricsHistory(reloadedContext);
+
+        for (const entry of branchValues) {
+            const syncSnaps = reloadedHistory.getSnapshots(entry.branch);
+            const asyncSnaps = await reloadedHistory.getSnapshotsAsync(entry.branch);
+            assert.strictEqual(syncSnaps.length, 1, `Reloaded sync series for ${entry.branch}`);
+            assert.strictEqual(asyncSnaps.length, 1, `Reloaded async series for ${entry.branch}`);
+            assert.strictEqual(syncSnaps[0].health, entry.health, `Health preserved for ${entry.branch}`);
+            assert.strictEqual(asyncSnaps[0].maintainability, entry.maintain, `Maintainability preserved for ${entry.branch}`);
+            assert.strictEqual(syncSnaps[0].complexity, entry.complex, `Complexity preserved for ${entry.branch}`);
+        }
+
+        // Subsequent append on constructor & toString after reload also persists cleanly
+        const updatedCtor = (reloadedHistory as any).applySnapshotForBranch(createMockMetrics(79, 82, 19, 0), 'constructor');
+        assert.strictEqual(updatedCtor.length, 2);
+        const updatedToStr = (reloadedHistory as any).applySnapshotForBranch(createMockMetrics(68, 72, 28, 0), 'toString');
+        assert.strictEqual(updatedToStr.length, 2);
+
+        // 4. Corrupted series in one branch must recover only that branch without breaking sibling branches
+        const persistedAfterUpdates = JSON.parse(JSON.stringify(reloadedState.get('gherkinPowerTools.historicalSnapshots')));
+        persistedAfterUpdates.branches['broken-series'] = 'corrupted-not-an-array';
+        persistedAfterUpdates.branches['partial-corrupt'] = [
+            null,
+            'bad-entry',
+            { timestamp: 12345, health: 'NaN' },
+            {
+                timestamp: '2026-01-01T00:00:00.000Z',
+                health: 77,
+                maintainability: 81,
+                complexity: 18,
+                techDebtTotal: 2,
+                metricsAlgorithmVersion: '1.1.0'
+            }
+        ];
+        reloadedState.set('gherkinPowerTools.historicalSnapshots', persistedAfterUpdates);
+
+        assert.deepStrictEqual(reloadedHistory.getSnapshots('broken-series'), []);
+        assert.deepStrictEqual(await reloadedHistory.getSnapshotsAsync('broken-series'), []);
+        assert.strictEqual(reloadedHistory.getSnapshots('partial-corrupt').length, 1);
+        assert.strictEqual(reloadedHistory.getSnapshots('partial-corrupt')[0].health, 77);
+        // Healthy sibling branches remain completely intact
+        assert.strictEqual(reloadedHistory.getSnapshots('release/1.9.0')[0].health, 91);
+        assert.strictEqual(reloadedHistory.getSnapshots('main')[0].health, 85);
+        assert.strictEqual(reloadedHistory.getSnapshots('constructor').length, 2);
+        assert.strictEqual(reloadedHistory.getSnapshots('toString').length, 2);
+
+        // Writing a new snapshot to the previously corrupted branch recovers cleanly
+        const recovered = (reloadedHistory as any).applySnapshotForBranch(createMockMetrics(95, 96, 5, 0), 'broken-series');
+        assert.strictEqual(recovered.length, 1);
+        assert.strictEqual(recovered[0].health, 95);
+        assert.strictEqual(reloadedHistory.getSnapshots('main')[0].health, 85);
+    });
 });

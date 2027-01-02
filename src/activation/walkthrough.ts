@@ -12,7 +12,7 @@ import { logger } from '../logger';
 export const EXECUTION_INSPECTOR_SAMPLE_FEATURE = [
     '# Execution Inspector Walkthrough Sample (read-only untitled preview)',
     '# Save into a workspace folder (for example, features/checkout_inspector_demo.feature)',
-    '# alongside Python Behave step definitions when you are ready to run tests from Testing.',
+    '# alongside Python Behave or pytest-bdd step definitions when you are ready to run tests from Testing.',
     '',
     'Feature: Checkout Pricing Walkthrough Sample',
     '  Verify cart totals and tier discounts before inspecting results in Execution Inspector.',
@@ -54,6 +54,21 @@ export const EXECUTION_INSPECTOR_SAMPLE_STEPS = [
     '@then("the order total should be {expected:d} EUR")',
     'def step_order_total(context, expected):',
     '    assert context.total == expected',
+    '',
+    '@given(\'a "{tier}" customer with cart subtotal {subtotal:d} {currency}\')',
+    'def step_tier_customer(context, tier, subtotal, currency):',
+    '    context.tier = tier',
+    '    context.subtotal = subtotal',
+    '    context.currency = currency',
+    '',
+    '@when("checkout pricing is evaluated")',
+    'def step_evaluate_pricing(context):',
+    '    discounts = {"standard": 0, "silver": 5, "gold": 10}',
+    '    context.final_total = context.subtotal - discounts.get(context.tier, 0)',
+    '',
+    '@then("the final total should be {expected:d} {currency}")',
+    'def step_final_total(context, expected, currency):',
+    '    assert context.final_total == expected and context.currency == currency',
     ''
 ].join('\n');
 
@@ -99,9 +114,11 @@ export function registerWalkthroughCommands(
         }),
 
         vscode.commands.registerCommand('gherkinPowerTools.format', async () => {
+            const isGherkinDoc = (doc: vscode.TextDocument) =>
+                doc.languageId === 'feature' || doc.languageId === 'gherkin';
             let editor = vscode.window.activeTextEditor;
-            if (!editor || editor.document.languageId !== 'feature') {
-                const featureEditor = vscode.window.visibleTextEditors.find(e => e.document.languageId === 'feature');
+            if (!editor || !isGherkinDoc(editor.document)) {
+                const featureEditor = vscode.window.visibleTextEditors.find(e => isGherkinDoc(e.document));
                 if (featureEditor) {
                     editor = featureEditor;
                 } else {
@@ -123,13 +140,28 @@ export function registerWalkthroughCommands(
                 return;
             }
 
-            const edits = await formatter.provideDocumentFormattingEdits(editor.document, {} as any, new vscode.CancellationTokenSource().token);
+            const initialVersion = editor.document.version;
+            const cts = new vscode.CancellationTokenSource();
+            let edits: vscode.TextEdit[] | undefined;
+            try {
+                edits = await formatter.provideDocumentFormattingEdits(editor.document, {} as any, cts.token);
+            } finally {
+                cts.dispose();
+            }
+
+            if (editor.document.isClosed || editor.document.version !== initialVersion) {
+                return;
+            }
+
             if (edits && edits.length > 0) {
-                await editor.edit(editBuilder => {
-                    for (const edit of edits) {
+                const applied = await editor.edit(editBuilder => {
+                    for (const edit of edits!) {
                         editBuilder.replace(edit.range, edit.newText);
                     }
                 });
+                if (!applied) {
+                    vscode.window.showWarningMessage("Formatting edits could not be applied because the document changed.");
+                }
             } else {
                 const { errors } = await astRepository.getAST(editor.document);
                 if (errors.length > 0) {

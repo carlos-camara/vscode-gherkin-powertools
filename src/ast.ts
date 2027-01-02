@@ -24,6 +24,7 @@ class AstRepository {
     private cache = new Map<string, CacheEntry>();
     private canonicalToKeys = new Map<string, Set<string>>();
     private uriGenerations = new Map<string, number>();
+    private nextGeneration = 1;
     private eventBusDisposable?: vscode.Disposable;
     
     // Soft memory budget (approx. 50MB)
@@ -35,7 +36,7 @@ class AstRepository {
     }
 
     private bumpGeneration(canonicalKey: string): number {
-        const next = (this.uriGenerations.get(canonicalKey) ?? 0) + 1;
+        const next = this.nextGeneration++;
         this.uriGenerations.set(canonicalKey, next);
         return next;
     }
@@ -130,7 +131,18 @@ class AstRepository {
         // Evict old entries if cache grows beyond soft memory budget
         this.evictIfNecessary();
 
-        const result = await promise;
+        let result: ParseResult;
+        try {
+            result = await promise;
+        } catch (err) {
+            const current = this.cache.get(uriStr);
+            if (current && current.generation === gen) {
+                this.currentCacheBytes = Math.max(0, this.currentCacheBytes - current.sizeBytes);
+                this.cache.delete(uriStr);
+                metricsLogger.updateCacheMemory(this.currentCacheBytes);
+            }
+            throw err;
+        }
         // If invalidated or superseded during async parse, ensure stale entry does not linger
         if (this.uriGenerations.get(canonicalKey) !== gen) {
             const current = this.cache.get(uriStr);
@@ -149,7 +161,7 @@ class AstRepository {
     public invalidate(uri: vscode.Uri): void {
         const uriStr = uri.toString();
         const canonicalKey = this.getCanonicalKey(uri);
-        this.bumpGeneration(canonicalKey);
+        this.uriGenerations.delete(canonicalKey);
 
         const keysToDelete = new Set<string>([uriStr]);
         const mappedKeys = this.canonicalToKeys.get(canonicalKey);
@@ -180,12 +192,15 @@ class AstRepository {
      */
     public invalidateUnderRoot(rootUri: vscode.Uri): void {
         const canonicalRoot = this.getCanonicalKey(rootUri);
-        this.bumpGeneration(canonicalRoot);
+        for (const key of Array.from(this.uriGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.uriGenerations.delete(key);
+            }
+        }
 
         const keysToDelete = new Set<string>();
         for (const [canonicalKey, mappedKeys] of Array.from(this.canonicalToKeys.entries())) {
             if (ResourceIdentity.isUriUnderRoot(canonicalKey, canonicalRoot)) {
-                this.bumpGeneration(canonicalKey);
                 for (const k of mappedKeys) {
                     keysToDelete.add(k);
                 }
@@ -216,9 +231,7 @@ class AstRepository {
      * Clears all cached ASTs and bumps generations so any in-flight parse is rejected.
      */
     public clear(): void {
-        for (const key of this.uriGenerations.keys()) {
-            this.bumpGeneration(key);
-        }
+        this.uriGenerations.clear();
         this.cache.clear();
         this.canonicalToKeys.clear();
         this.currentCacheBytes = 0;
@@ -247,6 +260,12 @@ class AstRepository {
                 const [uriStr, entry] = entries[i];
                 this.cache.delete(uriStr);
                 this.currentCacheBytes -= entry.sizeBytes;
+                for (const [canonicalKey, mappedKeys] of Array.from(this.canonicalToKeys.entries())) {
+                    if (mappedKeys.delete(uriStr) && mappedKeys.size === 0) {
+                        this.canonicalToKeys.delete(canonicalKey);
+                        this.uriGenerations.delete(canonicalKey);
+                    }
+                }
                 metricsLogger.recordCacheEviction();
                 i++;
             }

@@ -31,11 +31,17 @@ export function getOutputAndEventsScript(): string {
         const runOutputEmptyMsg = logsUnsupported
             ? 'Execution logs are not supported by this framework.'
             : 'Execution output is empty (0 lines captured).';
+        const isLoadingRunOutput = Boolean(run && ui.outputScope === 'run' && run.outputDeferred);
+        const isLoadingScenarioOutput = Boolean(run && ui.outputScope === 'scenario' && selectedScenario && selectedScenario.detailsDeferred);
         const rawText = !run
             ? 'No execution output available yet.'
             : (ui.outputScope === 'scenario'
-                ? (hasScenarioOutput ? selectedScenario.output : scenarioScopeEmptyMsg)
-                : (run.output && run.output.trim().length > 0 ? run.output : runOutputEmptyMsg));
+                ? (isLoadingScenarioOutput
+                    ? 'Loading scenario output...'
+                    : (hasScenarioOutput ? selectedScenario.output : scenarioScopeEmptyMsg))
+                : (isLoadingRunOutput
+                    ? 'Loading execution output...'
+                    : (run.output && run.output.trim().length > 0 ? run.output : runOutputEmptyMsg)));
         const rawLines = rawText.split('\\n');
         const q = ui.outputSearch.trim().toLowerCase();
         const matchedLines = q ? rawLines.filter(l => l.toLowerCase().includes(q)) : rawLines;
@@ -77,15 +83,15 @@ export function getOutputAndEventsScript(): string {
             '<div class="output-drawer-header">' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                     '<strong style="font-size:12px;">Execution Output</strong>' +
-                    '<button class="chip' + (ui.outputScope === 'run' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="run">Complete Run</button>' +
-                    '<button class="chip' + (ui.outputScope === 'scenario' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="scenario"' + (selectedScenario ? '' : ' disabled') + ' title="' + esc(scenarioTitleHint) + '">Selected Scenario</button>' +
+                    '<button class="chip' + (ui.outputScope === 'run' ? ' active' : '') + '" type="button" aria-pressed="' + (ui.outputScope === 'run' ? 'true' : 'false') + '" data-action="output-scope" data-scope="run">Complete Run</button>' +
+                    '<button class="chip' + (ui.outputScope === 'scenario' ? ' active' : '') + '" type="button" aria-pressed="' + (ui.outputScope === 'scenario' ? 'true' : 'false') + '" data-action="output-scope" data-scope="scenario"' + (selectedScenario ? '' : ' disabled') + ' title="' + esc(scenarioTitleHint) + '">Selected Scenario</button>' +
                     truncationNotice +
                     budgetEvictionNotice +
                 '</div>' +
-                '<div style="display:flex;align-items:center;gap:6px;">' +
+                '<div class="output-drawer-actions">' +
                     matchInfo +
-                    '<input class="search-input" style="min-width:140px;max-width:210px;padding:3px 8px;" type="search" placeholder="Filter output..." value="' + esc(ui.outputSearch) + '" data-action="output-search" aria-label="Filter execution output"/>' +
-                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Execution output" data-text="' + esc(rawText) + '">Copy</button>' +
+                    '<input class="search-input output-filter-input" type="search" placeholder="Filter output..." value="' + esc(ui.outputSearch) + '" data-action="output-search" aria-label="Filter execution output"/>' +
+                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Execution output" data-copy-source="execution-output">Copy</button>' +
                     '<button class="btn compact" type="button" data-action="open-native-output" title="Open native VS Code Test Results output panel">VS Code Output</button>' +
                     '<button class="btn compact" type="button" data-action="toggle-output">Close</button>' +
                 '</div>' +
@@ -95,24 +101,68 @@ export function getOutputAndEventsScript(): string {
         '</section>';
     }
 
+    function requestLazyDetails(run) {
+        if (!run || !run.id) { return; }
+        let targetSc = null;
+        if (snapshot.selection.tab === 'timeline') {
+            targetSc = getSelectedScenario(run, false);
+        } else if (snapshot.selection.tab === 'failures') {
+            targetSc = getSelectedScenario(run, true);
+        } else if (snapshot.selection.showOutput && ui.outputScope === 'scenario') {
+            targetSc = getSelectedScenario(run, false);
+        }
+        if (targetSc && targetSc.detailsDeferred) {
+            const detailKey = run.id + '::' + activeRevision + '::' + targetSc.id;
+            if (!requestedScenarioDetails.has(detailKey)) {
+                if (requestedScenarioDetails.size >= 1000) {
+                    requestedScenarioDetails.clear();
+                }
+                requestedScenarioDetails.add(detailKey);
+                postToHost({
+                    type: 'requestScenarioDetail',
+                    runId: run.id,
+                    revision: activeRevision,
+                    scenarioId: targetSc.id
+                });
+            }
+        }
+        if (snapshot.selection.showOutput && ui.outputScope === 'run' && run.outputDeferred) {
+            const outKey = run.id + '::' + activeRevision;
+            if (!requestedRunOutputs.has(outKey)) {
+                if (requestedRunOutputs.size >= 100) {
+                    requestedRunOutputs.clear();
+                }
+                requestedRunOutputs.add(outKey);
+                postToHost({
+                    type: 'requestRunOutput',
+                    runId: run.id,
+                    revision: activeRevision
+                });
+            }
+        }
+    }
+
     function requestLazyStepResolution(run) {
         if (!run || !run.capabilities || !run.capabilities.sourceNavigation) { return; }
         let sc = null;
         let step = null;
         if (snapshot.selection.tab === 'timeline') {
             sc = getSelectedScenario(run, false);
-            if (sc) {
+            if (sc && !sc.detailsDeferred) {
                 step = sc.steps.find(s => s.id === ui.selectedStepId) || sc.steps[0];
             }
         } else if (snapshot.selection.tab === 'failures') {
             sc = getSelectedScenario(run, true);
-            if (sc) {
+            if (sc && !sc.detailsDeferred) {
                 step = sc.steps.find(s => isFail(s.status)) || null;
             }
         }
         if (sc && step && !step.implementationLocation && step.text && !step.isHook) {
             const key = run.id + '::' + sc.id + '::' + step.id;
             if (requestedStepImpls.has(key)) { return; }
+            if (requestedStepImpls.size >= 1000) {
+                requestedStepImpls.clear();
+            }
             requestedStepImpls.add(key);
             postToHost({
                 type: 'resolveStepImpl',
@@ -131,7 +181,7 @@ export function getOutputAndEventsScript(): string {
         if (!toolbarSlot || !mainSlot || !mainContent || !outputSlot) {
             app.innerHTML =
                 '<div id="ei-toolbar-slot" class="ei-slot-contents"></div>' +
-                '<main id="ei-main-slot" class="main-content" role="tabpanel" aria-labelledby="tab-overview" tabindex="-1"><div id="ei-main-content" class="content-wrap"></div></main>' +
+                '<main id="ei-main-slot" class="main-content" tabindex="-1"><div id="ei-main-content" class="content-wrap" role="tabpanel" aria-labelledby="tab-overview"></div></main>' +
                 '<div id="ei-output-slot" class="ei-slot-contents"></div>';
             toolbarSlot = document.getElementById('ei-toolbar-slot');
             mainSlot = document.getElementById('ei-main-slot');
@@ -167,6 +217,17 @@ export function getOutputAndEventsScript(): string {
         const candidates = container.querySelectorAll('[data-row-key]');
         for (let i = 0; i < candidates.length; i++) {
             if (candidates[i].getAttribute && candidates[i].getAttribute('data-row-key') === rowKey) {
+                return candidates[i];
+            }
+        }
+        return null;
+    }
+
+    function findElementByStepKey(container, stepKey) {
+        if (!container || !stepKey || typeof container.querySelectorAll !== 'function') { return null; }
+        const candidates = container.querySelectorAll('[data-step-key]');
+        for (let i = 0; i < candidates.length; i++) {
+            if (candidates[i].getAttribute && candidates[i].getAttribute('data-step-key') === stepKey) {
                 return candidates[i];
             }
         }
@@ -219,8 +280,8 @@ export function getOutputAndEventsScript(): string {
 
         const run = snapshot.selectedRun || null;
         const curTab = snapshot.selection.tab || 'overview';
-        if (slots.mainSlot && typeof slots.mainSlot.setAttribute === 'function') {
-            slots.mainSlot.setAttribute('aria-labelledby', 'tab-' + curTab);
+        if (slots.mainContent && typeof slots.mainContent.setAttribute === 'function') {
+            slots.mainContent.setAttribute('aria-labelledby', 'tab-' + curTab);
         }
         const curRunId = run ? run.id : null;
         const sameContext = lastRenderedTab === curTab && lastRenderedRunId === curRunId;
@@ -297,6 +358,7 @@ export function getOutputAndEventsScript(): string {
         restoreFocusState(app, focusState, changedSlots);
 
         syncLiveClock(run);
+        requestLazyDetails(run);
         requestLazyStepResolution(run);
         persistUiState();
     }
@@ -307,7 +369,11 @@ export function getOutputAndEventsScript(): string {
 
         const prevRunHadOutput = Boolean(run.output && run.output.trim().length > 0);
         if (typeof msg.outputDelta === 'string' && msg.outputDelta.length > 0) {
-            run.output = (run.output || '') + msg.outputDelta;
+            if (run.outputDeferred) {
+                run.hasOutput = true;
+            } else {
+                run.output = (run.output || '') + msg.outputDelta;
+            }
         }
 
         let matchedScenario = null;
@@ -315,12 +381,20 @@ export function getOutputAndEventsScript(): string {
         if (msg.scenarioId && typeof msg.scenarioOutputDelta === 'string' && msg.scenarioOutputDelta.length > 0 && Array.isArray(run.scenarios)) {
             matchedScenario = run.scenarios.find(s => s.id === msg.scenarioId) || null;
             if (matchedScenario) {
-                prevScenarioHadOutput = Boolean(matchedScenario.output && matchedScenario.output.trim().length > 0);
-                matchedScenario.output = (matchedScenario.output || '') + msg.scenarioOutputDelta;
+                if (matchedScenario.detailsDeferred) {
+                    matchedScenario.hasOutput = true;
+                } else {
+                    prevScenarioHadOutput = Boolean(matchedScenario.output && matchedScenario.output.trim().length > 0);
+                    matchedScenario.output = (matchedScenario.output || '') + msg.scenarioOutputDelta;
+                }
             }
         }
 
         if (!snapshot.selection || !snapshot.selection.showOutput) {
+            return;
+        }
+        if ((ui.outputScope === 'run' && run.outputDeferred) || (ui.outputScope === 'scenario' && matchedScenario && matchedScenario.detailsDeferred)) {
+            requestLazyDetails(run);
             return;
         }
 
@@ -349,10 +423,6 @@ export function getOutputAndEventsScript(): string {
             pre.textContent = (pre.textContent || '') + deltaText;
             if (wasAtBottom) {
                 pre.scrollTop = pre.scrollHeight;
-            }
-            const copyBtn = outputSlot.querySelector('[data-action="copy-text"][data-label="Execution output"]');
-            if (copyBtn) {
-                copyBtn.setAttribute('data-text', ui.outputScope === 'scenario' ? (selectedScenario.output || '') : (run.output || ''));
             }
             lastOutputHtml = null;
             return;
@@ -410,9 +480,14 @@ export function getOutputAndEventsScript(): string {
             '<div style="font-weight:600;line-height:1.3;">' + esc(formatScenarioTitle(sc)) + '</div>' +
             '<div style="font-size:11px;color:var(--ei-muted);margin-top:2px;">' + esc(sc.featureName) + '</div>' +
             tagsHtml;
+        if (activePopoverTrigger && activePopoverTrigger !== cell) {
+            resetPopoverTriggerState(activePopoverTrigger);
+        }
+        activePopoverTrigger = cell;
         const rect = cell.getBoundingClientRect();
         const top = Math.max(8, rect.top > 120 ? rect.top - pop.offsetHeight - 8 : rect.bottom + 8);
-        const left = Math.max(8, Math.min(window.innerWidth - 320, rect.left - 20));
+        const popWidth = Math.min(315, Math.max(180, window.innerWidth - 16));
+        const left = Math.max(8, Math.min(window.innerWidth - popWidth - 8, rect.left - 20));
         pop.style.top = top + 'px';
         pop.style.left = left + 'px';
         pop.setAttribute('aria-hidden', 'false');
@@ -426,12 +501,25 @@ export function getOutputAndEventsScript(): string {
         const top = spaceBelow >= popHeight + 16
             ? rect.bottom + 8
             : Math.max(8, rect.top - popHeight - 8);
-        const popWidth = Math.min(315, pop.offsetWidth || 315);
-        const left = Math.max(8, Math.min(window.innerWidth - popWidth - 10, rect.left));
+        const popWidth = Math.min(315, Math.max(180, Math.min(pop.offsetWidth || 315, window.innerWidth - 16)));
+        const left = Math.max(8, Math.min(window.innerWidth - popWidth - 8, rect.left));
         pop.style.top = top + 'px';
         pop.style.left = left + 'px';
         pop.setAttribute('aria-hidden', 'false');
         pop.classList.add('visible');
+    }
+
+    let activePopoverTrigger = null;
+    let popoverSuppressNextToggleClick = false;
+
+    function resetPopoverTriggerState(trigger) {
+        if (!trigger) { return; }
+        if (typeof trigger.getAttribute === 'function' && trigger.getAttribute('aria-expanded') !== null && typeof trigger.setAttribute === 'function') {
+            trigger.setAttribute('aria-expanded', 'false');
+        }
+        if (typeof trigger.removeAttribute === 'function') {
+            trigger.removeAttribute('aria-describedby');
+        }
     }
 
     function showInsightPopover(tile) {
@@ -462,7 +550,15 @@ export function getOutputAndEventsScript(): string {
                 '</ul>';
         } else if (kind === 'wallclock') {
             const stepMs = typeof perf.totalMeasuredStepDurationMs === 'number' ? perf.totalMeasuredStepDurationMs : null;
-            const overheadMs = (typeof run.durationMs === 'number' && stepMs !== null && run.durationMs > stepMs + 20)
+            const canComputeOverhead = Boolean(
+                !perf.hasParallelOverlap &&
+                !perf.timingIncomplete &&
+                run.capabilities &&
+                run.capabilities.stepDurations &&
+                perf.totalSteps > 0 &&
+                perf.measuredSteps === perf.totalSteps
+            );
+            const overheadMs = (canComputeOverhead && typeof run.durationMs === 'number' && stepMs !== null && run.durationMs > stepMs + 20)
                 ? (run.durationMs - stepMs)
                 : null;
             html = '<div class="popover-title"><span style="color:var(--ei-running);">' + svgIcon('clock', 12) + '</span><span>Wall-Clock Time & Overhead</span></div>' +
@@ -524,15 +620,42 @@ export function getOutputAndEventsScript(): string {
         }
 
         pop.innerHTML = html;
+        if (activePopoverTrigger && activePopoverTrigger !== tile) {
+            resetPopoverTriggerState(activePopoverTrigger);
+        }
+        activePopoverTrigger = tile;
+        if (tile && typeof tile.getAttribute === 'function' && tile.getAttribute('aria-expanded') !== null && typeof tile.setAttribute === 'function') {
+            tile.setAttribute('aria-expanded', 'true');
+            tile.setAttribute('aria-describedby', 'map-popover');
+        }
         positionPopover(pop, tile);
     }
 
-    function hideMapPopover() {
+    function hideMapPopover(returnFocus) {
         const pop = document.getElementById('map-popover');
-        if (!pop) { return; }
-        pop.classList.remove('visible');
-        pop.setAttribute('aria-hidden', 'true');
+        const prevTrigger = activePopoverTrigger;
+        resetPopoverTriggerState(prevTrigger);
+        activePopoverTrigger = null;
+        popoverSuppressNextToggleClick = false;
+        if (pop) {
+            pop.classList.remove('visible');
+            pop.setAttribute('aria-hidden', 'true');
+        }
+        if (returnFocus && prevTrigger && typeof prevTrigger.focus === 'function') {
+            prevTrigger.focus();
+        }
     }
+
+    document.addEventListener('mousedown', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('[data-action="toggle-insight"]') : null;
+        if (!btn) {
+            popoverSuppressNextToggleClick = false;
+            return;
+        }
+        const pop = document.getElementById('map-popover');
+        const alreadyOpen = Boolean(pop && pop.classList && pop.classList.contains('visible') && activePopoverTrigger === btn);
+        popoverSuppressNextToggleClick = !alreadyOpen;
+    });
 
     document.addEventListener('mouseover', (e) => {
         const cell = e.target && e.target.closest ? e.target.closest('[data-hover-scenario]') : null;
@@ -565,6 +688,21 @@ export function getOutputAndEventsScript(): string {
         const run = snapshot.selectedRun;
 
         switch (action) {
+            case 'toggle-insight': {
+                if (popoverSuppressNextToggleClick) {
+                    popoverSuppressNextToggleClick = false;
+                    showInsightPopover(target);
+                    break;
+                }
+                const pop = document.getElementById('map-popover');
+                const isSameOpen = Boolean(pop && pop.classList && pop.classList.contains('visible') && activePopoverTrigger === target);
+                if (isSameOpen) {
+                    hideMapPopover(true);
+                } else {
+                    showInsightPopover(target);
+                }
+                break;
+            }
             case 'toggle-run-picker': {
                 ui.runPickerOpen = !ui.runPickerOpen;
                 render({ onlySlot: 'toolbar' });
@@ -607,7 +745,7 @@ export function getOutputAndEventsScript(): string {
                 ui.timelineSearch = '';
                 ui.timelineStatusFilter = 'all';
                 ui.timelineSort = 'order';
-                render();
+                render({ onlySlot: 'main' });
                 break;
             }
             case 'select-tab': {
@@ -685,6 +823,7 @@ export function getOutputAndEventsScript(): string {
                 if (sec && Object.prototype.hasOwnProperty.call(ui.collapsedSections, sec)) {
                     ui.collapsedSections[sec] = !ui.collapsedSections[sec];
                     hideMapPopover();
+                    persistUiState();
                     render();
                 }
                 break;
@@ -939,7 +1078,11 @@ export function getOutputAndEventsScript(): string {
             }
             case 'outline-param-filter-value': {
                 const paramName = target.getAttribute('data-param-name') || '';
-                const rawVal = target.getAttribute('data-param-value') || '';
+                const idxAttr = target.getAttribute('data-param-idx');
+                const bucketIdx = idxAttr !== null && idxAttr !== '' ? Number(idxAttr) : -1;
+                const rawVal = (Number.isInteger(bucketIdx) && bucketIdx >= 0 && bucketIdx < outlineParamBucketValues.length)
+                    ? outlineParamBucketValues[bucketIdx]
+                    : (target.getAttribute('data-param-value') || '');
                 const nextNorm = rawVal.trim().toLowerCase();
                 if (paramName) {
                     ui.outlineInsightParam = paramName;
@@ -947,7 +1090,7 @@ export function getOutputAndEventsScript(): string {
                 const sameActiveParam = Boolean(
                     ui.outlineParamFilter &&
                     ui.outlineParamFilter.param === paramName &&
-                    ui.outlineParamFilter.value.trim().toLowerCase() === nextNorm
+                    ui.outlineParamFilter.value === rawVal
                 );
                 if (sameActiveParam) {
                     ui.outlineParamFilter = null;
@@ -1033,8 +1176,11 @@ export function getOutputAndEventsScript(): string {
                 const stepId = target.getAttribute('data-step-id');
                 if (stepId) {
                     ui.selectedStepId = stepId;
-                    if (snapshot.selection.scenarioId) {
-                        postToHost({ type: 'selectScenario', scenarioId: snapshot.selection.scenarioId, tab: 'timeline', stepId });
+                    const activeSc = run ? getSelectedScenario(run, false) : null;
+                    const scId = snapshot.selection.scenarioId || (activeSc ? activeSc.id : undefined);
+                    if (scId) {
+                        snapshot.selection.scenarioId = scId;
+                        postToHost({ type: 'selectScenario', scenarioId: scId, tab: 'timeline', stepId });
                     }
                     render();
                 }
@@ -1091,7 +1237,15 @@ export function getOutputAndEventsScript(): string {
                 break;
             }
             case 'copy-text': {
-                const text = target.getAttribute('data-text') || '';
+                let text = target.getAttribute('data-text') || '';
+                if (target.getAttribute('data-copy-source') === 'execution-output' && run) {
+                    const selectedScenario = ui.outputScope === 'scenario'
+                        ? getSelectedScenario(run, snapshot.selection.tab === 'failures')
+                        : null;
+                    text = (ui.outputScope === 'scenario' && selectedScenario)
+                        ? (selectedScenario.output || '')
+                        : (run.output || '');
+                }
                 const label = target.getAttribute('data-label') || 'Text';
                 flashCopiedButton(target);
                 postToHost({ type: 'copyText', text, label });
@@ -1275,12 +1429,12 @@ export function getOutputAndEventsScript(): string {
             }
         }
 
-        // 2. Escape dismisses visible hover/focus tooltip (WCAG 1.4.13) or closes output drawer returning focus
+        // 2. Escape dismisses visible hover/focus tooltip (WCAG 1.4.13) and returns focus to its trigger, or closes output drawer returning focus
         if (e.key === 'Escape') {
             const pop = document.getElementById('map-popover');
             if (pop && pop.classList && pop.classList.contains('visible')) {
                 e.preventDefault();
-                hideMapPopover();
+                hideMapPopover(true);
                 return;
             }
             const inOutputDrawer = target && typeof target.closest === 'function' ? target.closest('.output-drawer') : null;
@@ -1430,40 +1584,70 @@ export function getOutputAndEventsScript(): string {
                 }
                 return;
             }
-            if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && snapshot.selection.tab === 'failures' && snapshot.selectedRun) {
+            const inOutputDrawer = Boolean(target && typeof target.closest === 'function' && target.closest('.output-drawer'));
+            const inTablist = Boolean(target && typeof target.closest === 'function' && target.closest('[role="tablist"]'));
+            const inFailureList = Boolean(target && typeof target.closest === 'function' && target.closest('.failure-list'));
+            const allowFailureKey = (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+                ? (!inOutputDrawer && !inTablist)
+                : (inFailureList && (e.key === 'Home' || e.key === 'End'));
+            if (allowFailureKey && snapshot.selection.tab === 'failures' && snapshot.selectedRun) {
                 const failedList = getFilteredFailures(snapshot.selectedRun);
                 if (failedList.length > 1) {
                     e.preventDefault();
                     const curIdx = Math.max(0, failedList.findIndex(s => s.id === snapshot.selection.scenarioId));
                     const nextIdx = e.key === 'ArrowDown'
                         ? Math.min(failedList.length - 1, curIdx + 1)
-                        : Math.max(0, curIdx - 1);
+                        : (e.key === 'ArrowUp'
+                            ? Math.max(0, curIdx - 1)
+                            : (e.key === 'Home' ? 0 : failedList.length - 1));
                     if (nextIdx !== curIdx) {
-                        snapshot.selection.scenarioId = failedList[nextIdx].id;
-                        postToHost({ type: 'selectScenario', scenarioId: failedList[nextIdx].id, tab: 'failures' });
-                        render();
+                        const nextId = failedList[nextIdx].id;
+                        snapshot.selection.scenarioId = nextId;
+                        postToHost({ type: 'selectScenario', scenarioId: nextId, tab: 'failures' });
+                        render({ onlySlot: 'main' });
+                        const appEl = document.getElementById('app');
+                        const nextEl = findElementByRowKey(appEl, nextId);
+                        if (nextEl && typeof nextEl.focus === 'function') {
+                            nextEl.focus({ preventScroll: false });
+                        }
                     }
                     return;
                 }
             }
-            if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && snapshot.selection.tab === 'timeline' && snapshot.selectedRun) {
+            const inWaterfall = Boolean(target && typeof target.closest === 'function' && target.closest('.waterfall-row'));
+            const allowWaterfallKey = (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+                ? (!inOutputDrawer && !inTablist)
+                : (inWaterfall && (e.key === 'Home' || e.key === 'End'));
+            if (allowWaterfallKey && snapshot.selection.tab === 'timeline' && snapshot.selectedRun) {
                 const sc = getSelectedScenario(snapshot.selectedRun, false);
                 if (sc && sc.steps && sc.steps.length > 1) {
                     e.preventDefault();
                     const curIdx = Math.max(0, sc.steps.findIndex(s => s.id === ui.selectedStepId));
                     const nextIdx = e.key === 'ArrowDown'
                         ? Math.min(sc.steps.length - 1, curIdx + 1)
-                        : Math.max(0, curIdx - 1);
+                        : (e.key === 'ArrowUp'
+                            ? Math.max(0, curIdx - 1)
+                            : (e.key === 'Home' ? 0 : sc.steps.length - 1));
                     if (nextIdx !== curIdx) {
-                        ui.selectedStepId = sc.steps[nextIdx].id;
-                        render();
+                        const nextStepId = sc.steps[nextIdx].id;
+                        ui.selectedStepId = nextStepId;
+                        snapshot.selection.scenarioId = sc.id;
+                        postToHost({ type: 'selectScenario', scenarioId: sc.id, tab: 'timeline', stepId: nextStepId });
+                        render({ onlySlot: 'main' });
+                        if (inWaterfall) {
+                            const appEl = document.getElementById('app');
+                            const nextStepEl = findElementByStepKey(appEl, nextStepId);
+                            if (nextStepEl && typeof nextStepEl.focus === 'function') {
+                                nextStepEl.focus({ preventScroll: false });
+                            }
+                        }
                     }
                     return;
                 }
             }
         }
 
-        if (!target || target.getAttribute('role') !== 'tab') { return; }
+        if (!target || typeof target.getAttribute !== 'function' || target.getAttribute('role') !== 'tab') { return; }
         const order = ['overview', 'timeline', 'failures'];
         const current = target.getAttribute('data-tab');
         const idx = order.indexOf(current);
@@ -1502,7 +1686,16 @@ export function getOutputAndEventsScript(): string {
             const prevRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
             snapshot = msg.payload;
             const nextRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
+            if (typeof snapshot.revision === 'number' && Number.isInteger(snapshot.revision) && snapshot.revision >= 1) {
+                activeRevision = snapshot.revision;
+            } else if (prevRunId !== nextRunId) {
+                activeRevision = activeRevision + 1;
+            }
+            requestedScenarioDetails.clear();
+            requestedRunOutputs.clear();
             if (prevRunId !== nextRunId) {
+                requestedStepImpls.clear();
+                outlineParamBucketValues = [];
                 const syncedUi = snapshot && snapshot.uiState ? snapshot.uiState : null;
                 ui.selectedStepId = (snapshot.selection && snapshot.selection.stepId)
                     || (syncedUi && syncedUi.selectedStepId)
@@ -1575,6 +1768,53 @@ export function getOutputAndEventsScript(): string {
                 lastAppliedVersion = msg.version;
             }
             applyOutputPatch(msg);
+            return;
+        }
+
+        if (msg.type === 'scenario_detail_patch' && typeof msg.runId === 'string' && typeof msg.revision === 'number' && msg.scenario && typeof msg.scenario === 'object') {
+            if (typeof msg.version === 'number') {
+                if (msg.version < lastAppliedVersion) { return; }
+                lastAppliedVersion = msg.version;
+            }
+            const run = snapshot && snapshot.selectedRun;
+            if (!run || run.id !== msg.runId || msg.revision !== activeRevision) {
+                return;
+            }
+            if (Array.isArray(run.scenarios)) {
+                const idx = run.scenarios.findIndex(s => s.id === msg.scenario.id);
+                if (idx >= 0) {
+                    run.scenarios[idx] = msg.scenario;
+                    requestedScenarioDetails.delete(run.id + '::' + activeRevision + '::' + msg.scenario.id);
+                    if (snapshot.selection && snapshot.selection.showOutput && ui.outputScope === 'scenario') {
+                        render();
+                    } else {
+                        render({ onlySlot: 'main' });
+                    }
+                }
+            }
+            return;
+        }
+
+        if (msg.type === 'run_output_patch' && typeof msg.runId === 'string' && typeof msg.revision === 'number' && typeof msg.output === 'string') {
+            if (typeof msg.version === 'number') {
+                if (msg.version < lastAppliedVersion) { return; }
+                lastAppliedVersion = msg.version;
+            }
+            const run = snapshot && snapshot.selectedRun;
+            if (!run || run.id !== msg.runId || msg.revision !== activeRevision) {
+                return;
+            }
+            run.output = msg.output;
+            run.outputDeferred = false;
+            run.hasOutput = msg.output.trim().length > 0;
+            if (typeof msg.outputTruncated === 'boolean') {
+                run.outputTruncated = msg.outputTruncated;
+            }
+            if (typeof msg.outputOmittedChars === 'number') {
+                run.outputOmittedChars = msg.outputOmittedChars;
+            }
+            requestedRunOutputs.delete(run.id + '::' + activeRevision);
+            render({ onlySlot: 'output' });
         }
     });
 

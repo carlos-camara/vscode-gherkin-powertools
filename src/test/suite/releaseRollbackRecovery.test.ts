@@ -157,18 +157,20 @@ function createCandidateFixture(
         smokeStatus?: 'passed' | 'failed' | 'omit';
     }
 ): { version: string; commit: string; vsixName: string; sha256: string } {
-    const version = overrides?.version ?? '1.8.9';
+    const version = overrides?.version ?? '1.9.0';
     const commit = overrides?.commit ?? '0123456789abcdef0123456789abcdef01234567';
     const vsixName = `gherkin-powertools-${version}.vsix`;
     const vsixBytes = Buffer.from(`PK\x03\x04fixture-${version}`);
     const sha256 = sha256Buffer(vsixBytes);
 
+    const releaseNotes = `### Fixed\n- Candidate ${version}\n`;
+    const releaseNotesSha256 = sha256Buffer(releaseNotes);
     fs.writeFileSync(path.join(dirPath, vsixName), vsixBytes);
-    fs.writeFileSync(path.join(dirPath, 'release_notes.md'), `### Fixed\n- Candidate ${version}\n`, 'utf8');
+    fs.writeFileSync(path.join(dirPath, 'release_notes.md'), releaseNotes, 'utf8');
     fs.writeFileSync(path.join(dirPath, 'checksums.txt'), `${sha256}  ${vsixName}\n`, 'utf8');
     fs.writeFileSync(
         path.join(dirPath, 'provenance.json'),
-        JSON.stringify({ version, tag: `v${version}`, vsixName, sha256, commit }, null, 2),
+        JSON.stringify({ provenanceSchemaVersion: 2, version, tag: `v${version}`, vsixName, sha256, releaseNotesSha256, commit }, null, 2),
         'utf8'
     );
 
@@ -220,7 +222,7 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
         }
     });
 
-    test('Normal success case: runbook policy passes, v1.8.8 tag fallback exists, corrective patch plans cleanly, and isolated profile rollback drill downgrades while preserving settings', function () {
+    test('Normal success case: runbook policy passes, v1.8.9 tag fallback exists, corrective patch plans cleanly, and isolated profile rollback drill downgrades while preserving settings', function () {
         this.timeout(120000);
 
         // 1. Live recovery runbook and CLI policy mode pass without mutating anything
@@ -246,29 +248,29 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
             GIT_COMMITTER_EMAIL: 'release-test@example.com'
         };
         assert.strictEqual(cp.spawnSync('git', ['init'], { cwd: tagRepoDir, encoding: 'utf8' }).status, 0);
-        fs.writeFileSync(path.join(tagRepoDir, 'package.json'), '{"version":"1.8.8"}\n', 'utf8');
+        fs.writeFileSync(path.join(tagRepoDir, 'package.json'), '{"version":"1.8.9"}\n', 'utf8');
         assert.strictEqual(cp.spawnSync('git', ['add', 'package.json'], { cwd: tagRepoDir, encoding: 'utf8' }).status, 0);
         assert.strictEqual(
-            cp.spawnSync('git', ['commit', '-m', 'release v1.8.8'], { cwd: tagRepoDir, encoding: 'utf8', env: gitEnv }).status,
+            cp.spawnSync('git', ['commit', '-m', 'release v1.8.9'], { cwd: tagRepoDir, encoding: 'utf8', env: gitEnv }).status,
             0
         );
-        assert.strictEqual(cp.spawnSync('git', ['tag', 'v1.8.8'], { cwd: tagRepoDir, encoding: 'utf8' }).status, 0);
+        assert.strictEqual(cp.spawnSync('git', ['tag', 'v1.8.9'], { cwd: tagRepoDir, encoding: 'utf8' }).status, 0);
 
-        const tagFallback = recoveryModule.verifyGitTagFallback(tagRepoDir, 'v1.8.8');
-        assert.strictEqual(tagFallback.passed, true, `Expected v1.8.8 fallback tag: ${JSON.stringify(tagFallback.violations)}`);
+        const tagFallback = recoveryModule.verifyGitTagFallback(tagRepoDir, 'v1.8.9');
+        assert.strictEqual(tagFallback.passed, true, `Expected v1.8.9 fallback tag: ${JSON.stringify(tagFallback.violations)}`);
         assert.match(tagFallback.commit, /^[a-f0-9]{40}$/i);
         assert.ok(tagFallback.rebuildCommands.some((cmd: string) => cmd.includes('git worktree add')));
 
-        // 3. Forward corrective patch planning succeeds (1.8.9 -> 1.8.10)
+        // 3. Forward corrective patch planning succeeds (1.9.0 -> 1.9.1)
         const correctivePlan = recoveryModule.planCorrectiveRelease({
-            brokenVersion: '1.8.9',
-            proposedVersion: '1.8.10',
+            brokenVersion: '1.9.0',
+            proposedVersion: '1.9.1',
             repoRoot: REPO_ROOT
         });
         assert.strictEqual(correctivePlan.passed, true, `Corrective plan failed: ${JSON.stringify(correctivePlan.violations)}`);
-        assert.strictEqual(correctivePlan.proposedTag, 'v1.8.10');
+        assert.strictEqual(correctivePlan.proposedTag, 'v1.9.1');
 
-        // 4. Isolated VS Code profile rollback drill: install 1.8.9 -> seed settings.json -> rollback to verified 1.8.8 -> confirm @1.8.8 active & settings intact
+        // 4. Isolated VS Code profile rollback drill: install 1.9.0 -> seed settings.json -> rollback to verified 1.8.9 -> confirm @1.8.9 active & settings intact
         const drillDir = makeTempDir('gpt-recovery-drill-');
         const buildRes = rcSmokeModule.buildReleaseCandidate({
             repoRoot: REPO_ROOT,
@@ -278,26 +280,48 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
         });
         assert.strictEqual(buildRes.passed, true, `Failed to build candidate VSIX for drill: ${JSON.stringify(buildRes.violations)}`);
 
-        const prevVsixPath = path.join(drillDir, 'gherkin-powertools-1.8.8.vsix');
-        createRepackagedVersionVsix(buildRes.vsixPath, '1.8.8', prevVsixPath);
+        const prevVsixPath = path.join(drillDir, 'gherkin-powertools-1.8.9.vsix');
+        createRepackagedVersionVsix(buildRes.vsixPath, '1.8.9', prevVsixPath);
         const prevSha256 = recoveryModule.computeFileSha256(prevVsixPath);
 
         const rollbackCheck = recoveryModule.verifyRollbackArtifact(prevVsixPath, {
-            expectedVersion: '1.8.8',
+            expectedVersion: '1.8.9',
             expectedSha256: prevSha256,
-            brokenVersion: '1.8.9'
+            brokenVersion: '1.9.0'
         });
         assert.strictEqual(rollbackCheck.passed, true, `Rollback artifact verification failed: ${JSON.stringify(rollbackCheck.violations)}`);
 
         const drillRes = recoveryModule.executeIsolatedRollbackDrill(buildRes.vsixPath, prevVsixPath, {
             repoRoot: REPO_ROOT,
-            brokenVersion: '1.8.9',
-            expectedRollbackVersion: '1.8.8',
+            brokenVersion: buildRes.provenance.version,
+            expectedRollbackVersion: '1.8.9',
             expectedRollbackSha256: prevSha256
         });
         assert.strictEqual(drillRes.passed, true, `Isolated rollback drill failed: ${JSON.stringify(drillRes.violations)}`);
-        assert.strictEqual(drillRes.installedVersion, '1.8.8');
+        assert.strictEqual(drillRes.installedVersion, '1.8.9');
         assert.strictEqual(drillRes.settingsPreserved, true);
+
+        // 5. Full isolated upgrade-and-rollback round-trip (1.8.9 -> current candidate -> 1.8.9) preserves Behave + pytest-bdd settings
+        const roundTripRes = recoveryModule.executeIsolatedUpgradeAndRollbackDrill(prevVsixPath, buildRes.vsixPath, {
+            repoRoot: REPO_ROOT,
+            expectedPreviousVersion: '1.8.9',
+            expectedPreviousSha256: prevSha256,
+            expectedCandidateVersion: buildRes.provenance.version,
+            expectedCandidateSha256: buildRes.provenance.sha256,
+            seedSettings: {
+                'gherkinPowerTools.profile': 'team',
+                'gherkinPowerTools.indentation.steps': 2,
+                'gherkinPowerTools.behave.stepGlobs': ['features/steps/**/*.py'],
+                'gherkinPowerTools.framework': 'auto',
+                'gherkinPowerTools.pytest.additionalArguments': ['-v']
+            }
+        });
+        assert.strictEqual(roundTripRes.passed, true, `Isolated upgrade/rollback round-trip failed: ${JSON.stringify(roundTripRes.violations)}`);
+        assert.strictEqual(roundTripRes.previousInstalledVersion, '1.8.9');
+        assert.strictEqual(roundTripRes.upgradedVersion, buildRes.provenance.version);
+        assert.strictEqual(roundTripRes.rolledBackVersion, '1.8.9');
+        assert.strictEqual(roundTripRes.settingsPreservedAfterUpgrade, true);
+        assert.strictEqual(roundTripRes.settingsPreservedAfterRollback, true);
     });
 
     test('Bad candidate: blocks publish on failed smoke test, stale commit, or failed upstream job without mutating candidate artifacts', () => {
@@ -341,11 +365,144 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
         });
         assert.strictEqual(stop3.publishBlocked, true);
         assert.ok(stop3.violations.some((v: RecoveryViolation) => v.code === 'STALE_COMMIT' || v.code === 'COMMIT_MISMATCH'));
+
+        // 4. Skipped mandatory python-bdd-matrix job blocks publish cleanly
+        const stop4 = recoveryModule.evaluateBadCandidateStopPublish(failedJobDir, {
+            expectedVersion: f2.version,
+            expectedCommit: f2.commit,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'skipped' }
+        });
+        assert.strictEqual(stop4.publishBlocked, true);
+        assert.strictEqual(stop4.stopPublishRequired, true);
+        assert.ok(stop4.violations.length > 0);
+
+        // 5. Matrix report enforcement: missing matrix reports block publish, while complete SHA-bound matrix attestations pass
+        const matrixDir = makeTempDir('gpt-matrix-reports-');
+        const stopMissingMatrix = recoveryModule.evaluateBadCandidateStopPublish(failedJobDir, {
+            expectedVersion: f2.version,
+            expectedCommit: f2.commit,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'success' },
+            requireMatrixReports: true,
+            matrixReportsDir: matrixDir
+        });
+        assert.strictEqual(stopMissingMatrix.publishBlocked, true);
+        assert.ok(
+            stopMissingMatrix.violations.some((v: RecoveryViolation) => v.code === 'MISSING_MATRIX_REPORT'),
+            `Expected MISSING_MATRIX_REPORT, got: ${JSON.stringify(stopMissingMatrix.violations)}`
+        );
+
+        const releaseGateModule = require(path.join(REPO_ROOT, 'scripts', 'release-quality-gate.js'));
+        for (const leg of releaseGateModule.REQUIRED_PYTHON_BDD_MATRIX_LEGS) {
+            releaseGateModule.recordMatrixAttestation({
+                outPath: path.join(matrixDir, releaseGateModule.getMatrixReportFilename(leg.os, leg.tier)),
+                commit: f2.commit,
+                matrixOs: leg.os,
+                matrixTier: leg.tier,
+                pythonVersion: leg.python
+            });
+        }
+        const passWithMatrix = recoveryModule.evaluateBadCandidateStopPublish(failedJobDir, {
+            expectedVersion: f2.version,
+            expectedCommit: f2.commit,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'success' },
+            requireMatrixReports: true,
+            matrixReportsDir: matrixDir
+        });
+        assert.strictEqual(
+            passWithMatrix.publishBlocked,
+            false,
+            `Expected valid SHA-bound matrix reports to unblock publish, got violations: ${JSON.stringify(passWithMatrix.violations)}`
+        );
+        assert.strictEqual(passWithMatrix.gateReady, true);
+        assert.strictEqual(passWithMatrix.smokePassed, true);
     });
 
     test('Post-release regression: rejects non-older rollback targets and blocks tag reuse or non-forward corrective releases', () => {
         const dir = makeTempDir('gpt-post-release-reg-');
-        const sameVersionVsix = path.join(dir, 'gherkin-powertools-1.8.9.vsix');
+        const sameVersionVsix = path.join(dir, 'gherkin-powertools-1.9.0.vsix');
+        writeStoredZip(
+            [
+                {
+                    name: 'extension/package.json',
+                    payload: Buffer.from(
+                        JSON.stringify({ name: 'vscode-gherkin-powertools', publisher: 'carloscamara', version: '1.9.0' }),
+                        'utf8'
+                    )
+                }
+            ],
+            sameVersionVsix
+        );
+
+        // 1. Attempting to "rollback" to the same broken version (1.9.0) is rejected
+        const sameVerCheck = recoveryModule.verifyRollbackArtifact(sameVersionVsix, {
+            brokenVersion: '1.9.0'
+        });
+        assert.strictEqual(sameVerCheck.passed, false);
+        assert.ok(
+            sameVerCheck.violations.some((v: RecoveryViolation) => v.code === 'INVALID_ROLLBACK_VERSION'),
+            `Expected INVALID_ROLLBACK_VERSION, got: ${JSON.stringify(sameVerCheck.violations)}`
+        );
+
+        // 2. Attempting to reuse broken version 1.9.0 as corrective release is rejected
+        const reusePlan = recoveryModule.planCorrectiveRelease({
+            brokenVersion: '1.9.0',
+            proposedVersion: '1.9.0',
+            existingTags: ['v1.8.9', 'v1.9.0']
+        });
+        assert.strictEqual(reusePlan.passed, false);
+        assert.ok(reusePlan.violations.some((v: RecoveryViolation) => v.code === 'INVALID_CORRECTIVE_VERSION'));
+        assert.ok(reusePlan.violations.some((v: RecoveryViolation) => v.code === 'TAG_ALREADY_EXISTS'));
+
+        // 3. CLI rejects reusing version tag cleanly with exit 1
+        const badPlanCli = runRecoveryCli([
+            '--mode', 'plan-corrective',
+            '--broken-version', '1.9.0',
+            '--proposed-version', '1.9.0'
+        ]);
+        assert.strictEqual(badPlanCli.status, 1);
+        assert.match(badPlanCli.stderr, /\[INVALID_CORRECTIVE_VERSION\]/);
+    });
+
+    test('Unavailable old artifact & failure paths: rejects missing, zero-byte, corrupted, or hash-mismatched VSIX, missing tag, and incomplete runbook cleanly', () => {
+        const dir = makeTempDir('gpt-unavailable-old-');
+
+        // 1. Missing rollback VSIX
+        const missingVsix = path.join(dir, 'missing-1.8.9.vsix');
+        const missingRes = recoveryModule.verifyRollbackArtifact(missingVsix, {
+            expectedVersion: '1.8.9',
+            brokenVersion: '1.9.0'
+        });
+        assert.strictEqual(missingRes.passed, false);
+        assert.ok(missingRes.violations.some((v: RecoveryViolation) => v.code === 'UNAVAILABLE_ROLLBACK_ARTIFACT'));
+        assert.strictEqual(fs.existsSync(missingVsix), false);
+
+        // 2. Zero-byte rollback VSIX
+        const emptyVsix = path.join(dir, 'empty-1.8.9.vsix');
+        fs.writeFileSync(emptyVsix, Buffer.alloc(0));
+        const emptyRes = recoveryModule.verifyRollbackArtifact(emptyVsix, { expectedVersion: '1.8.9' });
+        assert.strictEqual(emptyRes.passed, false);
+        assert.ok(emptyRes.violations.some((v: RecoveryViolation) => v.code === 'UNAVAILABLE_ROLLBACK_ARTIFACT'));
+
+        // 3. Corrupted non-ZIP rollback VSIX
+        const corruptVsix = path.join(dir, 'corrupt-1.8.9.vsix');
+        fs.writeFileSync(corruptVsix, 'NOT_A_VALID_ZIP_FILE', 'utf8');
+        const corruptRes = recoveryModule.verifyRollbackArtifact(corruptVsix, { expectedVersion: '1.8.9' });
+        assert.strictEqual(corruptRes.passed, false);
+        assert.ok(corruptRes.violations.some((v: RecoveryViolation) => v.code === 'CORRUPT_ROLLBACK_ARTIFACT'));
+
+        const corruptRoundTrip = recoveryModule.executeIsolatedUpgradeAndRollbackDrill(corruptVsix, corruptVsix, {
+            repoRoot: REPO_ROOT,
+            expectedPreviousVersion: '1.8.9',
+            expectedCandidateVersion: '1.9.0'
+        });
+        assert.strictEqual(corruptRoundTrip.passed, false);
+        assert.ok(corruptRoundTrip.violations.some((v: RecoveryViolation) => v.code === 'CORRUPT_ROLLBACK_ARTIFACT'));
+
+        // 4. SHA-256 hash mismatch blocks isolated drill before touching any VS Code profile
+        const validZip = path.join(dir, 'hash-mismatch-1.8.9.vsix');
         writeStoredZip(
             [
                 {
@@ -356,84 +513,12 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
                     )
                 }
             ],
-            sameVersionVsix
-        );
-
-        // 1. Attempting to "rollback" to the same broken version (1.8.9) is rejected
-        const sameVerCheck = recoveryModule.verifyRollbackArtifact(sameVersionVsix, {
-            brokenVersion: '1.8.9'
-        });
-        assert.strictEqual(sameVerCheck.passed, false);
-        assert.ok(
-            sameVerCheck.violations.some((v: RecoveryViolation) => v.code === 'INVALID_ROLLBACK_VERSION'),
-            `Expected INVALID_ROLLBACK_VERSION, got: ${JSON.stringify(sameVerCheck.violations)}`
-        );
-
-        // 2. Attempting to reuse broken version 1.8.9 as corrective release is rejected
-        const reusePlan = recoveryModule.planCorrectiveRelease({
-            brokenVersion: '1.8.9',
-            proposedVersion: '1.8.9',
-            existingTags: ['v1.8.8', 'v1.8.9']
-        });
-        assert.strictEqual(reusePlan.passed, false);
-        assert.ok(reusePlan.violations.some((v: RecoveryViolation) => v.code === 'INVALID_CORRECTIVE_VERSION'));
-        assert.ok(reusePlan.violations.some((v: RecoveryViolation) => v.code === 'TAG_ALREADY_EXISTS'));
-
-        // 3. CLI rejects reusing version tag cleanly with exit 1
-        const badPlanCli = runRecoveryCli([
-            '--mode', 'plan-corrective',
-            '--broken-version', '1.8.9',
-            '--proposed-version', '1.8.9'
-        ]);
-        assert.strictEqual(badPlanCli.status, 1);
-        assert.match(badPlanCli.stderr, /\[INVALID_CORRECTIVE_VERSION\]/);
-    });
-
-    test('Unavailable old artifact & failure paths: rejects missing, zero-byte, corrupted, or hash-mismatched VSIX, missing tag, and incomplete runbook cleanly', () => {
-        const dir = makeTempDir('gpt-unavailable-old-');
-
-        // 1. Missing rollback VSIX
-        const missingVsix = path.join(dir, 'missing-1.8.8.vsix');
-        const missingRes = recoveryModule.verifyRollbackArtifact(missingVsix, {
-            expectedVersion: '1.8.8',
-            brokenVersion: '1.8.9'
-        });
-        assert.strictEqual(missingRes.passed, false);
-        assert.ok(missingRes.violations.some((v: RecoveryViolation) => v.code === 'UNAVAILABLE_ROLLBACK_ARTIFACT'));
-        assert.strictEqual(fs.existsSync(missingVsix), false);
-
-        // 2. Zero-byte rollback VSIX
-        const emptyVsix = path.join(dir, 'empty-1.8.8.vsix');
-        fs.writeFileSync(emptyVsix, Buffer.alloc(0));
-        const emptyRes = recoveryModule.verifyRollbackArtifact(emptyVsix, { expectedVersion: '1.8.8' });
-        assert.strictEqual(emptyRes.passed, false);
-        assert.ok(emptyRes.violations.some((v: RecoveryViolation) => v.code === 'UNAVAILABLE_ROLLBACK_ARTIFACT'));
-
-        // 3. Corrupted non-ZIP rollback VSIX
-        const corruptVsix = path.join(dir, 'corrupt-1.8.8.vsix');
-        fs.writeFileSync(corruptVsix, 'NOT_A_VALID_ZIP_FILE', 'utf8');
-        const corruptRes = recoveryModule.verifyRollbackArtifact(corruptVsix, { expectedVersion: '1.8.8' });
-        assert.strictEqual(corruptRes.passed, false);
-        assert.ok(corruptRes.violations.some((v: RecoveryViolation) => v.code === 'CORRUPT_ROLLBACK_ARTIFACT'));
-
-        // 4. SHA-256 hash mismatch blocks isolated drill before touching any VS Code profile
-        const validZip = path.join(dir, 'hash-mismatch-1.8.8.vsix');
-        writeStoredZip(
-            [
-                {
-                    name: 'extension/package.json',
-                    payload: Buffer.from(
-                        JSON.stringify({ name: 'vscode-gherkin-powertools', publisher: 'carloscamara', version: '1.8.8' }),
-                        'utf8'
-                    )
-                }
-            ],
             validZip
         );
         const drillBlocked = recoveryModule.executeIsolatedRollbackDrill(null, validZip, {
             repoRoot: REPO_ROOT,
-            brokenVersion: '1.8.9',
-            expectedRollbackVersion: '1.8.8',
+            brokenVersion: '1.9.0',
+            expectedRollbackVersion: '1.8.9',
             expectedRollbackSha256: '0'.repeat(64)
         });
         assert.strictEqual(drillBlocked.passed, false);

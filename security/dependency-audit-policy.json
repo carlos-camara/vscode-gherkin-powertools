@@ -9,6 +9,14 @@
     "critical",
     "high"
   ],
+  "allowedRuntimeLicenses": [
+    "MIT",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Apache-2.0",
+    "0BSD"
+  ],
   "vendoredAssets": [
     {
       "path": "assets/vendor/chart.umd.min.js",

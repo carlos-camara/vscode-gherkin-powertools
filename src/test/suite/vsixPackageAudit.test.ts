@@ -81,6 +81,16 @@ suite('VSIX Package Contents Security Audit Test Suite', () => {
         writeRel(root, 'extension/assets/logo-transparent.png', 'PNG');
         writeRel(root, 'extension/assets/execution-inspector.svg', '<svg></svg>');
         writeRel(root, 'extension/assets/vscode_behave_formatter.py', '# Behave formatter\n');
+        writeRel(
+            root,
+            'extension/assets/vscode_pytest_bdd_collector.py',
+            'SCHEMA_VERSION = 1\nREPORT_ENV_VAR = "GHERKIN_POWERTOOLS_COLLECTION_REPORT"\nCHANNEL_NONCE_ENV_VAR = "GHERKIN_POWERTOOLS_CHANNEL_NONCE"\n'
+        );
+        writeRel(
+            root,
+            'extension/assets/vscode_pytest_bdd_reporter.py',
+            'SCHEMA_VERSION = 1\nEVENTS_ENV_VAR = "GHERKIN_POWERTOOLS_PYTEST_EVENTS"\nCHANNEL_NONCE_ENV_VAR = "GHERKIN_POWERTOOLS_CHANNEL_NONCE"\n'
+        );
         writeRel(root, 'extension/assets/vendor/chart.umd.min.js', '/*! Chart.js v4.6.3 */\nwindow.Chart = {};\n');
         writeRel(root, 'extension/assets/walkthrough/1_open.md', '# Open\n');
         return root;
@@ -116,7 +126,7 @@ suite('VSIX Package Contents Security Audit Test Suite', () => {
         assert.strictEqual(hiddenViolations.length, 4, `Expected all 4 hidden paths flagged: ${JSON.stringify(result.violations)}`);
     });
 
-    test('Python scripts: only allowlisted vscode_behave_formatter.py is permitted; extra .py and bytecode fail', () => {
+    test('Python scripts: only allowlisted runtime Python plugins are permitted; extra .py and bytecode fail', () => {
         const root = buildValidExtractedVsixFixture();
         writeRel(root, 'extension/assets/unapproved_helper.py', 'print("hi")\n');
         writeRel(root, 'extension/assets/__pycache__/vscode_behave_formatter.cpython-312.pyc', 'pyc');

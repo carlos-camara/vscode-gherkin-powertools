@@ -24,6 +24,17 @@ import {
     getExecutableLeafScenarios,
     sanitizeDurationMs
 } from './statistics';
+import {
+    extractSensitiveExampleValues,
+    isSensitiveExampleColumn,
+    redactSensitiveExampleValuesInText
+} from '../../utils/secretRedaction';
+
+export {
+    extractSensitiveExampleValues,
+    isSensitiveExampleColumn,
+    redactSensitiveExampleValuesInText
+};
 
 /**
  * Shortens absolute or nested file paths inside an error line to their basename
@@ -50,11 +61,19 @@ export function cleanErrorMessageForDisplay(rawMessage: string): string {
     return joined || cleaned;
 }
 
+const VISUAL_DIFF_GUIDE_RE = /^(?:\?\s*[\^~+\-\s]+|[\^~+\-=?|]+(?:\s+[\^~+\-=?|]+)*)$/;
+const PYTEST_E_LINE_RE = /^E(?:\s+(.*))?$/;
+
+function isVisualDiffGuideLine(line: string): boolean {
+    const trimmed = line.trim();
+    return !trimmed || VISUAL_DIFF_GUIDE_RE.test(trimmed);
+}
+
 /**
  * Extracts the concise, real error headline from an ExecutionError, skipping
  * runner boilerplate prefixes (`USING RUNNER: ...`, `Step: ...`, Python
- * `Traceback (most recent call last):`, and `File "..."` stack frames) so
- * summaries and clusters show the actual exception.
+ * `Traceback (most recent call last):`, visual diff pointer guides, and
+ * `File "..."` stack frames) so summaries and clusters show the actual exception.
  */
 export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'Execution failed'): string {
     if (!err) {
@@ -70,7 +89,8 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
             .split(/\r?\n/)
             .map(l => l.trim())
             .filter(Boolean)
-            .filter(l => !/^Step:\s*/i.test(l) && !/^USING RUNNER:\s*/i.test(l));
+            .filter(l => !/^Step:\s*/i.test(l) && !/^USING RUNNER:\s*/i.test(l))
+            .filter(l => !isVisualDiffGuideLine(l));
         if (lines.length === 0) {
             return undefined;
         }
@@ -102,12 +122,12 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
             const tailStart = lastFrameIdx >= 0 ? lastFrameIdx + 1 : 0;
             for (let i = tailStart; i < lines.length; i++) {
                 const line = lines[i];
-                if (/^Traceback \(most recent call last\):/i.test(line) || /^File\s+"/.test(line) || /^[~^]+$/.test(line)) {
+                if (/^Traceback \(most recent call last\):/i.test(line) || /^File\s+"/.test(line) || isVisualDiffGuideLine(line)) {
                     continue;
                 }
                 if (/^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\b\s*(?::|$)|ASSERT FAILED:)/i.test(line)) {
                     const bareHeader = /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\s*:\s*$/i.test(line);
-                    if (bareHeader && i + 1 < lines.length && !/^[~^]+$/.test(lines[i + 1])) {
+                    if (bareHeader && i + 1 < lines.length && !isVisualDiffGuideLine(lines[i + 1])) {
                         return shortenPathsInErrorLine(`${line} ${lines[i + 1]}`);
                     }
                     return shortenPathsInErrorLine(line);
@@ -115,9 +135,33 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
             }
             for (let i = lines.length - 1; i >= 0; i--) {
                 const line = lines[i];
-                if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !/^[~^]+$/.test(line)) {
+                if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !isVisualDiffGuideLine(line)) {
                     return shortenPathsInErrorLine(line);
                 }
+            }
+        }
+        // Pytest traceback blocks use "E   ..." prefixes; pick the first useful line of the last E-block
+        const eBlocks: string[][] = [];
+        let currentEBlock: string[] = [];
+        for (const line of lines) {
+            const match = PYTEST_E_LINE_RE.exec(line);
+            if (match) {
+                const content = (match[1] ?? '').trim();
+                if (content && !isVisualDiffGuideLine(content)) {
+                    currentEBlock.push(content);
+                }
+            } else if (currentEBlock.length > 0) {
+                eBlocks.push(currentEBlock);
+                currentEBlock = [];
+            }
+        }
+        if (currentEBlock.length > 0) {
+            eBlocks.push(currentEBlock);
+        }
+        if (eBlocks.length > 0) {
+            const lastBlock = eBlocks[eBlocks.length - 1];
+            if (lastBlock.length > 0) {
+                return shortenPathsInErrorLine(lastBlock[0]);
             }
         }
         const nonFrame = lines.find(l => !/^File\s+"/.test(l) && !/^at\s+/.test(l) && !/^Traceback\b/i.test(l));
@@ -135,34 +179,149 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
 }
 
 /**
- * Redacts sensitive tokens, embedded URL credentials, and local user home paths
- * from failure strings used in fingerprints, group labels, and exported summaries
- * without mutating raw in-memory `ExecutionError` records.
+ * Redacts sensitive tokens, private keys, HTTP auth/session headers, embedded
+ * URL credentials, and local user home paths from failure strings used in
+ * fingerprints, group labels, and exported summaries without mutating raw
+ * in-memory `ExecutionError` records.
  */
 export function redactSensitiveFailureText(text: string): string {
     if (!text) {
         return '';
     }
-    return text
+    let result = text;
+    if (result.includes('PRIVATE KEY-----')) {
+        result = result.replace(
+            /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+            '<redacted-private-key>'
+        );
+        result = result.replace(
+            /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g,
+            '<redacted-private-key>'
+        );
+    }
+    result = result
         // Local user home directories (Windows & POSIX)
         .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"':;]+/gi, '<home>')
         .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>')
         // Embedded URL credentials (scheme://user:pass@host)
         .replace(
-            /\b(https?|wss?|ftp|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@/gi,
+            /\b([a-zA-Z][a-zA-Z0-9+.-]*):\/\/[^/\s:@]+:[^/\s@]+@/gi,
             '$1://<redacted>@'
         )
-        // Bearer / Basic authorization headers
+        // HTTP Authorization / Proxy-Authorization headers (colon or equals, optional JSON quotes)
+        .replace(
+            /(\b(?:Proxy-)?Authorization["']?\s*[:=]\s*['"]?)(?:(Bearer|Basic|Digest|Token|ApiKey)\s+([^'"\s\r\n,;}\]]+)|([^'"\s\r\n,;}\]]+))(['"]?)/gi,
+            (
+                _match,
+                prefix: string,
+                scheme: string | undefined,
+                _schemeVal: string | undefined,
+                _rawVal: string | undefined,
+                suffix: string
+            ) => (scheme ? `${prefix}${scheme} <redacted>${suffix}` : `${prefix}<redacted>${suffix}`)
+        )
+        // HTTP Cookie / Set-Cookie headers (redact full cookie payload across semicolon-separated pairs)
+        .replace(
+            /(\b(?:Set-)?Cookie["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n}\]]+)/gi,
+            '$1<redacted>'
+        )
+        // Standalone Bearer / Basic tokens
         .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, '$1 <redacted>')
         // JWT tokens
         .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '<redacted-jwt>')
-        // Common VCS / API secret token prefixes
-        .replace(/\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/g, '<redacted-token>')
-        // Key-value secret assignments
+        // Common VCS / cloud / API secret token prefixes
         .replace(
-            /(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token)\s*[:=]\s*['"]?)([^'"\s,;}\])]+)(['"]?)/gi,
-            '$1<redacted>$3'
+            /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g,
+            '<redacted-token>'
         );
+    // Key-value secret assignments & API/auth headers (e.g. X-API-Key, db_password='...', password=...)
+    // Guarded by separator check and bounded prefix length ({0,32}) to prevent quadratic backtracking on long payloads.
+    if (result.includes(':') || result.includes('=')) {
+        result = result.replace(
+            /((?:^|[\s:'",;&?({\[])[A-Za-z0-9_.-]{0,32}(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|credential|token)["']?\s*[:=]\s*)(?:(['"])([^'"\r\n]*)\2|([^'"\s,;&}\])]+))/gi,
+            (_m, prefix: string, quote: string | undefined) =>
+                quote ? `${prefix}${quote}<redacted>${quote}` : `${prefix}<redacted>`
+        );
+    }
+    return result;
+}
+
+/**
+ * Redacts an individual `Examples:` cell value based on both its column header
+ * semantics and inline secret patterns while preserving empty cells.
+ */
+export function redactExampleCellValue(columnName: string | undefined, value: string): string {
+    const raw = String(value ?? '');
+    if (!raw.trim()) {
+        return raw;
+    }
+    if (isSensitiveExampleColumn(columnName)) {
+        return '<redacted>';
+    }
+    return redactSensitiveFailureText(raw);
+}
+
+/**
+ * Redacts all cell values in an `Examples:` row using column-aware and
+ * pattern-aware redaction without mutating the source arrays.
+ */
+export function redactExampleRowValues(
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined
+): string[] {
+    if (!Array.isArray(values) || values.length === 0) {
+        return [];
+    }
+    return values.map((val, idx) => redactExampleCellValue(columns?.[idx], String(val ?? '')));
+}
+
+/**
+ * Redacts a compact `exampleLabel` in place using both inline secret patterns
+ * and column-aware sensitive cell replacement, without expanding long cell
+ * payloads into the label.
+ */
+export function redactExampleLabel(
+    label: string | undefined,
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined
+): string | undefined {
+    if (!label) {
+        return label;
+    }
+    const result = redactSensitiveFailureText(label);
+    return redactSensitiveExampleValuesInText(result, extractSensitiveExampleValues(columns, values));
+}
+
+/**
+ * Formats a redacted `col=val | ...` summary for an `Examples:` row, falling
+ * back to pattern-redacted `fallbackText` when structured values are unavailable.
+ * Optional `maxCellChars` keeps summary strings bounded for long cell payloads.
+ */
+export function formatRedactedExampleRowSummary(
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined,
+    fallbackText?: string,
+    maxCellChars?: number
+): string | undefined {
+    if (Array.isArray(values) && values.length > 0) {
+        const redactedVals = redactExampleRowValues(columns, values);
+        const parts = redactedVals.map((val, idx) => {
+            const boundedVal =
+                typeof maxCellChars === 'number' && maxCellChars > 0 && val.length > maxCellChars
+                    ? `${val.slice(0, maxCellChars)}…`
+                    : val;
+            const col = columns?.[idx]?.trim();
+            return col ? `${col}=${boundedVal}` : boundedVal;
+        });
+        const joined = parts.join(' | ').trim();
+        if (joined) {
+            return joined;
+        }
+    }
+    if (fallbackText && fallbackText.trim()) {
+        return redactSensitiveFailureText(fallbackText.trim());
+    }
+    return undefined;
 }
 
 /**
@@ -199,6 +358,15 @@ function isFrameworkInternalPath(filePath: string): boolean {
         norm.includes('/behave/model.py') ||
         norm.includes('/behave/matchers.py') ||
         norm.includes('/behave/runner.py') ||
+        norm.includes('/site-packages/_pytest/') ||
+        norm.includes('/dist-packages/_pytest/') ||
+        norm.includes('/site-packages/pytest/') ||
+        norm.includes('/dist-packages/pytest/') ||
+        norm.includes('/site-packages/pluggy/') ||
+        norm.includes('/dist-packages/pluggy/') ||
+        norm.includes('/site-packages/pytest_bdd/') ||
+        norm.includes('/dist-packages/pytest_bdd/') ||
+        norm.includes('vscode_pytest_bdd_reporter.py') ||
         norm.startsWith('<frozen') ||
         norm.includes('importlib')
     );
@@ -247,6 +415,14 @@ function extractReliableErrorSource(
                 pyFrames.push({
                     filePath: jsMatch[2].trim(),
                     funcName: jsMatch[1]?.trim()
+                });
+                continue;
+            }
+            const pytestMatch = rawLine.match(/^\s*([^\s:()"']+\.py):\d+:(?:\s*in\s+([^\r\n]+))?/);
+            if (pytestMatch) {
+                pyFrames.push({
+                    filePath: pytestMatch[1].trim(),
+                    funcName: pytestMatch[2]?.trim()
                 });
             }
         }
@@ -314,7 +490,11 @@ const GENERIC_UNCHARACTERIZED_MESSAGES = new Set([
 export function buildFailureSignature(scenario: ScenarioExecution): FailureFingerprint {
     const rawSteps = Array.isArray(scenario.steps) ? scenario.steps : [];
     const failedStep = rawSteps.find(st => st && isFailureStatus(st.status));
-    const err = failedStep?.error || scenario.error;
+    const failureOrigin = scenario.failureOrigin ?? scenario.error?.failureOrigin;
+    const preferScenarioError =
+        Boolean(scenario.error) &&
+        (failureOrigin === 'setup' || failureOrigin === 'teardown' || failureOrigin === 'collection' || !failedStep);
+    const err = preferScenarioError ? scenario.error : (failedStep?.error || scenario.error);
     const rawMsg = stripAnsi(err?.message || '').trim();
     const rawStack = stripAnsi(err?.stackTrace || '').trim();
 
@@ -323,8 +503,18 @@ export function buildFailureSignature(scenario: ScenarioExecution): FailureFinge
     const exceptionType = err?.exceptionType || extractExceptionType(rawMsg) || extractExceptionType(rawStack);
     const sourceFrame = extractReliableErrorSource(err, failedStep);
 
-    const safeHeadline = redactSensitiveFailureText(rawHeadline);
-    const normalizedHeadline = normalizeVolatileFailureTokens(rawHeadline);
+    const sensitiveExampleValues = extractSensitiveExampleValues(
+        scenario.exampleColumns,
+        scenario.exampleValues
+    );
+    const safeHeadline = redactSensitiveExampleValuesInText(
+        redactSensitiveFailureText(rawHeadline),
+        sensitiveExampleValues
+    );
+    const normalizedHeadline = redactSensitiveExampleValuesInText(
+        normalizeVolatileFailureTokens(rawHeadline),
+        sensitiveExampleValues
+    );
 
     // Determine whether we have enough reliable signal to group similar failures safely
     const strippedDetail = exceptionType
@@ -346,15 +536,26 @@ export function buildFailureSignature(scenario: ScenarioExecution): FailureFinge
         : truncatedNorm;
 
     if (isAmbiguous) {
-        const scenarioLabel = scenario.exampleLabel
-            ? `${scenario.scenarioName} [${scenario.exampleLabel}]`
-            : scenario.scenarioName;
+        const scSensitive = extractSensitiveExampleValues(scenario.exampleColumns, scenario.exampleValues);
+        const safeScenarioName = redactSensitiveExampleValuesInText(
+            redactSensitiveFailureText(scenario.scenarioName),
+            scSensitive
+        );
+        const safeExLabel = scenario.exampleLabel
+            ? redactExampleLabel(scenario.exampleLabel, scenario.exampleColumns, scenario.exampleValues)
+            : undefined;
+        const scenarioLabel = safeExLabel
+            ? `${safeScenarioName} [${safeExLabel}]`
+            : safeScenarioName;
         signature = `${signature} — ${scenarioLabel}`.slice(0, 160);
     }
 
+    const originScope =
+        failureOrigin && failureOrigin !== 'step' ? failureOrigin : undefined;
     const canonicalPayload = JSON.stringify({
         v: FAILURE_FINGERPRINT_VERSION,
         status: classifyExecutionStatus(scenario.status),
+        ...(originScope ? { failureOrigin: originScope } : {}),
         exceptionType: (exceptionType ?? '').trim(),
         sourceFrame: (sourceFrame ?? '').trim().toLowerCase(),
         normalizedMessage: truncatedNorm,
@@ -521,8 +722,8 @@ function buildScenarioOutlineResultsFromRows(
                 ? sc.exampleValues!.map((_, idx) => `Column ${idx + 1}`)
                 : ['Example']);
         const rawValues = hasStructuredVals
-            ? [...sc.exampleValues!]
-            : [fallbackText || 'Unknown'];
+            ? redactExampleRowValues(rawColumns, sc.exampleValues)
+            : [fallbackText ? redactSensitiveFailureText(fallbackText) : 'Unknown'];
 
         let block = blocksByKey.get(groupKey);
         if (!block) {
@@ -592,10 +793,12 @@ function buildScenarioOutlineResultsFromRows(
                 rowIndex,
                 line: sc.line,
                 status: sc.status,
-                durationMs: sanitizeDurationMs(sc.durationMs),
+                durationMs: sc.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(sc.durationMs),
                 columns: [...rawColumns],
                 values: [...rawValues],
-                exampleLabel: sc.exampleLabel,
+                exampleLabel: sc.exampleLabel
+                    ? redactExampleLabel(sc.exampleLabel, rawColumns, sc.exampleValues)
+                    : undefined,
                 tags: sc.tags ? [...sc.tags] : undefined,
                 isSelected: sc.id === selected.id,
                 canNavigate,
@@ -603,7 +806,12 @@ function buildScenarioOutlineResultsFromRows(
                 canDebug,
                 sourceFreshness,
                 isStaleNavigation,
-                hasMissingMetadata: missingRowValues || (!hasGroupName && !hasGroupIndex)
+                hasMissingMetadata: missingRowValues || (!hasGroupName && !hasGroupIndex),
+                ...(sc.runtimeNodeId ? { runtimeNodeId: sc.runtimeNodeId } : {}),
+                ...(sc.customParameterId ? { customParameterId: redactSensitiveFailureText(sc.customParameterId) } : {}),
+                ...(sc.bindingName ? { bindingName: redactSensitiveFailureText(sc.bindingName) } : {}),
+                ...(sc.outcomeAnnotation ? { outcomeAnnotation: sc.outcomeAnnotation } : {}),
+                ...(sc.failureOrigin ? { failureOrigin: sc.failureOrigin } : {})
             }
         });
     }
@@ -655,12 +863,37 @@ function buildScenarioOutlineResultsFromRows(
             };
         });
 
+    const distinctSourceRows = new Set<string>();
+    const distinctBindings = new Set<string>();
+    for (const blk of sortedBlocks) {
+        for (const r of blk.rows) {
+            distinctSourceRows.add(`${blk.groupKey}::${r.rowIndex}::${r.line ?? 'na'}`);
+            if (r.bindingName) {
+                distinctBindings.add(r.bindingName);
+            }
+        }
+    }
+    const distinctSourceRowCount = distinctSourceRows.size;
+    const hasMultipleInvocationsPerRow = matchingRows.length > distinctSourceRowCount;
+    const hasMultipleBindings = distinctBindings.size > 1;
+
+    const selectedSensitive = extractSensitiveExampleValues(selected.exampleColumns, selected.exampleValues);
+    const safeOutlineName = selected.scenarioName
+        ? redactSensitiveExampleValuesInText(redactSensitiveFailureText(selected.scenarioName), selectedSensitive)
+        : 'Unknown Scenario';
+    const safeFeatureName = selected.featureName
+        ? redactSensitiveExampleValuesInText(redactSensitiveFailureText(selected.featureName), selectedSensitive)
+        : 'Unknown Feature';
+
     return {
         outlineScenarioId: selected.scenarioId || selected.id,
-        outlineName: selected.scenarioName || 'Unknown Scenario',
-        featureName: selected.featureName || 'Unknown Feature',
+        outlineName: safeOutlineName,
+        featureName: safeFeatureName,
         featureUri: selected.featureUri,
         totalRows: matchingRows.length,
+        ...(distinctSourceRowCount > 0 ? { distinctSourceRowCount } : {}),
+        ...(hasMultipleInvocationsPerRow ? { hasMultipleInvocationsPerRow: true } : {}),
+        ...(hasMultipleBindings ? { hasMultipleBindings: true } : {}),
         isPartialSelection: run.selection?.kind === 'partial',
         blocks: sortedBlocks
     };

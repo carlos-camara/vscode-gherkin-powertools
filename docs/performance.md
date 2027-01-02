@@ -6,13 +6,13 @@ Gherkin PowerTools is designed to remain lightweight and unobtrusive, even in ve
 
 The extension uses **lazy activation** (`onLanguage:feature`). It will not start, load dependencies, or consume memory until you open a Gherkin document.
 
-## Workspaces without Behave
+## Workspaces without Python BDD
 
-If you open a Gherkin document in a project that does not use Python Behave, Gherkin PowerTools gracefully functions as a pure formatter, TextMate/semantic highlighter, and structural linter. When no Python step files match `stepGlobs`, the symbol index stays empty with minimal background overhead and zero Python AST parsing.
+If you open a Gherkin document in a project that does not use Python Behave or `pytest-bdd`, Gherkin PowerTools gracefully functions as a pure formatter, TextMate/semantic highlighter, and structural linter. When no Python step files or `pytest-bdd` modules are detected, the symbol index stays empty with minimal background overhead and zero Python AST parsing.
 
 ## Large-Workspace Behavior
 
-When Behave is detected, the extension builds a robust index to provide navigation and IntelliSense.
+When Behave or `pytest-bdd` is detected, the extension builds a robust index to provide navigation and IntelliSense.
 
 - **Deferred Indexing**: Heavy workspace scanning is deferred asynchronously (default `2000ms` delay via `DeferredBootstrap`) on the Extension Host event loop so activation stays instant and editor features (like formatting and syntax highlighting) are immediately available.
 - **Fault-Isolated Capabilities**: Core systems (like Symbol Cache and Workspace Graph) boot up as isolated capabilities. If an optional cache takes too long or fails to read from the disk due to locking, it automatically retries with exponential backoff without halting the essential file-watching systems, ensuring immediate responsiveness.
@@ -156,8 +156,8 @@ Recorded on `2026-12-13` using Node `v26.14.0` (V8 `14.6.202.34-node.58`) on an 
 |---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
 | 100 cases | 100 | 5 / 5 | 2,012.95 | 60.24 | 1.37 | 308.65 | 286 | 5.07 | 34.67 |
 | 1,000 cases | 1,000 | 25 / 17 | 8,174.16 | 62.06 | 5.20 | 305.80 | 3,343 | 8.26 | 13.35 |
-| 5,000 cases | 5,000 | 100 / 36 | — | 568.13 | 21.93 | 312.23 | 17,412 | 40.93 | 21.02 |
-| 10,000 cases | 10,000 | 200 / 50 | — | 2,012.43 | 41.13 | 304.62 | 34,776 | 69.69 | 37.26 |
+| 5,000 cases | 5,000 | 100 / 36 | N/A | 568.13 | 21.93 | 312.23 | 17,412 | 40.93 | 21.02 |
+| 10,000 cases | 10,000 | 200 / 50 | N/A | 2,012.43 | 41.13 | 304.62 | 34,776 | 69.69 | 37.26 |
 | Excluded folders (800 noise) | 200 | 10 / 5 | 3,510.29 (40 leaked) | 39.44 (0 leaked) | 1.94 | 313.35 | 521 | -0.27 | 9.87 |
 | Rapid changes (25 edits) | 200 | 10 / 5 | 3,458.46 (stale AST) | 13.05 | 1.59 | 314.29 | 521 | -19.40 | 0.00 |
 
@@ -174,6 +174,13 @@ Enforced regression budgets in `scripts/benchmark-workspace-indexing.js` (note: 
 - **5,000 cases:** discovery `<= 1,500 ms`, cold `<= 20,000 ms`, warm `<= 2,500 ms`, incremental `<= 1,000 ms`
 - **10,000 cases:** discovery `<= 3,000 ms`, cold `<= 40,000 ms`, warm `<= 5,000 ms`, incremental `<= 1,500 ms`
 - **Excluded folders:** `0` leaked excluded files, discovery `<= 1,500 ms`, cold `<= 3,000 ms`
+
+### Mixed Behave + `pytest-bdd` Workspace Indexing Benchmark (`npm run bench:mixed`)
+
+To guard mixed multi-root and `pytest-bdd` workspaces against quadratic invalidation or cross-root cache thrashing, `scripts/benchmark-mixed-workspace.js` (`npm run bench:mixed`, covered by `src/test/suite/mixedWorkspaceBenchmark.bench.test.ts`) measures cold/warm indexing and completion latency distributions (`min`/`p50`/`p95`/`max`).
+It also exercises rapid step-edit bursts, nested `conftest.py` invalidation, and real committed fixtures:
+- `PytestBddEditorIntelligenceService` caches parsed feature ASTs (`featureAstCache`) and per-index module visibility scopes (`scopeCacheByIndex`), avoids redundant disk reads during active step-line typing, and prevents Behave file changes from evicting unrelated `pytest-bdd` project caches.
+- `WorkspaceGraph.runAtomicFullBuild()` reuses freshly indexed step resolutions and indexed `unsupportedDefinitions` from `SymbolCache`, avoiding `O(S × D)` rescans across mixed workspaces.
 
 ## Regular Expression Hardening & ReDoS Protection
 
@@ -232,10 +239,10 @@ Measured on `2026-12-14` using Node `v26.14.0` on `win32 x64` (`12th Gen Intel(R
 |---|---:|---:|---:|---:|
 | Production bundle (`dist/extension.js`) | `497.63 KB` | `1,063.18 KB` | `1,066.46 KB` | `+568.83 KB` (Execution Inspector + analytics/security) |
 | Cold module `require()` (median of 3) | `23.38 ms` | `34.53 ms` | `33.81 ms` | `+10.43 ms` (expected from bundle growth) |
-| Cold `activate()` — No-Gherkin | `29.11 ms` (`2` scans) | `29.42 ms` (`6` scans) | `29.51 ms` (`2` scans) | Parity (`-66.7%` scans vs pre-fix) |
-| Warm `activate()` — No-Gherkin | `3.10 ms` (`2` scans) | `1.82 ms` (`6` scans) | `1.73 ms` (`2` scans) | `-44.2%` latency, exact scan parity |
-| Activation + Bootstrap — Normal (25F / 10S) | `1.85 ms` (`3` scans) | `1.60 ms` (`7` scans) | `2.02 ms` (`4` scans) | `-42.9%` scans vs pre-fix (`0` webviews) |
-| Activation + Bootstrap — Large (200F / 50S) | `2.69 ms` (`3` scans) | `2.44 ms` (`7` scans) | `1.91 ms` (`4` scans) | `-29.0%` latency, `-42.9%` scans vs pre-fix |
+| Cold `activate()` (No-Gherkin) | `29.11 ms` (`2` scans) | `29.42 ms` (`6` scans) | `29.51 ms` (`2` scans) | Parity (`-66.7%` scans vs pre-fix) |
+| Warm `activate()` (No-Gherkin) | `3.10 ms` (`2` scans) | `1.82 ms` (`6` scans) | `1.73 ms` (`2` scans) | `-44.2%` latency, exact scan parity |
+| Activation + Bootstrap (Normal: 25F / 10S) | `1.85 ms` (`3` scans) | `1.60 ms` (`7` scans) | `2.02 ms` (`4` scans) | `-42.9%` scans vs pre-fix (`0` webviews) |
+| Activation + Bootstrap (Large: 200F / 50S) | `2.69 ms` (`3` scans) | `2.44 ms` (`7` scans) | `1.91 ms` (`4` scans) | `-29.0%` latency, `-42.9%` scans vs pre-fix |
 | `ExecutionInspectorController` eager? | N/A | `true` | `false` (`0` webviews) | Deferred until user opens Inspector/sidebar |
 
 ## Memory Recovery After Repeated Executions

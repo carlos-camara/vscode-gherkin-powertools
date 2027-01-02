@@ -13,7 +13,7 @@ The built-in formatter is powered by the official `@cucumber/gherkin` AST, ensur
 You can format the entire document, just a selection, or align tables automatically as you type:
 - **Format Document:** <kbd>Shift+Alt+F</kbd> (<kbd>Shift+Option+F</kbd> on macOS)
 - **Format Selection:** <kbd>Ctrl+K Ctrl+F</kbd> (<kbd>Cmd+K Cmd+F</kbd> on macOS)
-- **Format On Type (`|` and `Enter`):** Enabled out of the box for `.feature` files via language-scoped `[feature]` defaults — automatically aligns the active Data Table or `Examples:` table whenever you close a cell with `|` or press <kbd>Enter</kbd> at the end of a row.
+- **Format On Type (`|` and `Enter`):** Enabled out of the box for `.feature` files via language-scoped `[feature]` defaults. It automatically aligns the active Data Table or `Examples:` table whenever you close a cell with `|` or press <kbd>Enter</kbd> at the end of a row.
   It works locally even while the current row or other scenarios are incomplete, respects escaped `\|` pipes, and ignores tables inside DocStrings.
 
 To disable live on-type table alignment while keeping manual formatting (`Shift+Alt+F`), override it in your VS Code settings:
@@ -75,8 +75,30 @@ The real-time AST linter validates your Gherkin structure **as you type**. It gr
 - **Closed, Deleted, and Renamed Resources:** Real-time linter diagnostics (`gherkin`) are cleared immediately when a document is closed, deleted, renamed (clearing the old URI before re-linting open targets), or when its workspace folder is removed or linting is disabled.
   Workspace-level anti-pattern diagnostics (`gherkin-antipatterns`) reflect the disk-backed workspace graph, immediately clear deleted/renamed resources and disabled states, and invalidate in-flight analyses so deleted or renamed findings are never resurrected.
 
-### Quick Fixes
+### Quick Fixes & Refactoring
 For common structural errors (like a missing colon or misspelled keyword), place your cursor anywhere on the line with the underlined text and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) or click the lightbulb to apply a Quick Fix.
+
+#### Convert Scenario to Scenario Outline
+Place your cursor on any plain `Scenario` (or inside a step containing quoted strings or numeric literals) and trigger **Refactor / Quick Fix** (<kbd>Ctrl+.</kbd> or <kbd>Ctrl+Shift+R</kbd>) to run **Convert to 'Scenario Outline'**:
+- **Automatic Literal Extraction:** Extracts double-quoted strings (`"alice"` → `"<param>"`), standalone single-quoted strings (`'gold'` → `'<param>'`, without breaking contractions like `don't` or `user's`), and standalone numeric literals (`10.0`, `42`, `-5` → `<param>`) while leaving Data Tables, DocStrings, comments, and existing `<placeholders>` untouched.
+- **Smart Column Naming & Deduplication:** When a step unambiguously matches an indexed Python Behave definition, column names are inferred automatically from the Python parameter names (for example `<username>` or `<expected>`); otherwise deterministic names (`<param1>`, `<param2>`) are generated, reusing the same placeholder when an identical literal repeats within the scenario.
+- **Dialect-Aware & Escaped Examples Table:** Rewrites the header and inserts an aligned `Examples:` table using the active document's Gherkin dialect (such as `Esquema del escenario` / `Ejemplos` in Spanish, `Plan du scénario` / `Exemples` in French, or `Szenariogrundriss` / `Beispiele` in German), escaping `|` (`\|`) and `\` (`\\`) losslessly.
+  Runs purely in memory and remains available in Restricted Mode.
+
+#### Extract Common Steps to Background
+When 2 or more `Scenario` / `Scenario Outline` blocks inside the same `Feature` or `Rule` share identical leading `Given` preconditions, place your cursor on any shared step (or the scenario / `Rule` / `Feature` header) and press <kbd>Ctrl+.</kbd> (<kbd>Ctrl+Shift+R</kbd>) to run **Extract common steps to 'Background'**:
+- **Scope-Aware & Rule-Isolated:** Extracts into a `Rule`-level `Background:` without touching sibling rules, or into a `Feature`-level `Background:` only when every scenario in the `Feature` shares the prefix without conflicting `Rule` backgrounds.
+- **Appends Cleanly & Promotes Continuations:** Inserts a new localized `Background:` above the first scenario (preserving its `@tags`) or appends to an existing `Background:` using the dialect's `And` keyword.
+  Promotes any newly leading `And` step in each scenario back to the primary `Given` keyword, moves identical attached Data Tables / DocStrings, and skips `Scenario Outline` `<placeholder>` steps so the resulting `Background:` stays valid.
+- **70+ Dialects & Restricted Mode:** Uses the document's active dialect (`Antecedentes:`, `Contexte:`, `Grundlage:`, etc.) and runs purely in memory without requiring Workspace Trust.
+
+#### Table Quick Refactorings (Data Table & Examples)
+Place your cursor in any cell of a well-formed Gherkin Data Table or `Examples:` table (outside DocStrings) and press <kbd>Ctrl+.</kbd> (<kbd>Ctrl+Shift+R</kbd>) to run in-memory table refactorings:
+- **Add column after '&lt;col&gt;'**: Inserts a new aligned column immediately after the active column across header and body rows, allocating a unique `new_col` header name.
+- **Duplicate table row**: Duplicates the active body row cleanly below the current line while keeping column widths aligned.
+- **Delete column '&lt;col&gt;'**: Removes the active column across all rows (when 2 or more columns exist) and realigns the remaining columns.
+- **Sort table by '&lt;col&gt;' (A→Z / Z→A)**: Sorts body rows deterministically by the active column (automatically detecting numeric/currency/percentage columns vs natural text, omitting no-op directions, and skipping tables with intervening `#` row comments).
+  All four actions preserve escaped `\|` pipes and trailing inline `#` comments, work across all 70+ Gherkin dialects, and stay enabled in Restricted Mode.
 
 #### Batch Quick Fixes
 Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to automatically correct all non-overlapping, deterministic (semantics-preserving) Quick Fixes across the entire active document without breaking undo history.
@@ -113,7 +135,7 @@ The extension natively integrates with VS Code's Outline view and Breadcrumbs.
 ### Semantic Folding & Native Editing Ergonomics
 
 Gherkin PowerTools ships a native `language-configuration.json` and an AST-backed `FoldingRangeProvider` for `.feature` files:
-- **Line Comments (`Toggle Line Comment` — <kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>, or <kbd>Ctrl+K Ctrl+C</kbd> on non-US keyboards):** Comment and uncomment individual steps or entire selections with `#`.
+- **Line Comments (`Toggle Line Comment`, <kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>, or <kbd>Ctrl+K Ctrl+C</kbd> on non-US keyboards):** Comment and uncomment individual steps or entire selections with `#`.
 - **Auto-Closing & Surrounding Pairs:** Typing `"` or `<` automatically closes the pair, and selecting text before typing `"`, `'`, `<`, or `|` wraps the selection cleanly; `"""` and ```` ``` ```` DocStrings auto-close as well.
 - **Smart Auto-Indentation:** Pressing <kbd>Enter</kbd> after `Feature:`, `Rule:`, `Background:`, `Scenario:`, `Scenario Outline:`, or `Examples:` (including localized EN/ES/FR/DE/PT keywords) automatically indents the next line.
 - **AST Semantic Folding:** Collapse and expand `Feature`, `Rule`, `Background`, `Scenario`, `Scenario Outline`, `Examples`, Data Tables, multi-line DocStrings (even with internal blank lines), and `#` comment blocks across all 70+ Gherkin dialects.
@@ -135,7 +157,7 @@ Ambiguous, unsupported/dynamic, empty, cancelled, stale-document, or untrusted r
 
 ### Stale Reference & Remote Navigation Safety
 Across Go to Definition, Impact Details QuickPick, the Project Health Dashboard, and the Execution Inspector, navigation targets are verified against canonical resource identity and live file availability (both local `file://` and remote `vscode-remote://` / `vscode-vfs://` workspaces).
-If a historical file was renamed, deleted, or modified after a run, the extension reports the stale reference clearly—and rejects unrelated out-of-workspace paths—instead of silently opening a lookalike file with the same basename.
+If a historical file was renamed, deleted, or modified after a run, the extension reports the stale reference clearly (and rejects unrelated out-of-workspace paths) instead of silently opening a lookalike file with the same basename.
 
 ### AST-Based Parameter Completion & Multi-Row Outline Resolution
 When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your `Examples:` tables (cleanly consuming any auto-closed `>` right after the cursor so accepting a suggestion never produces double `>>`).

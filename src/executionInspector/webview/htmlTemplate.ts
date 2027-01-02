@@ -17,7 +17,7 @@ export function buildInspectorCsp(nonce: string, cspSource: string): string {
         cspSource,
         allowScripts: true,
         allowInlineStyles: true,
-        allowDataImages: true
+        allowDataImages: false
     });
 }
 

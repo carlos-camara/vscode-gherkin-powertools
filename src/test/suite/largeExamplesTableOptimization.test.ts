@@ -62,9 +62,9 @@ function buildLargeOutlineStore(rowCount: number, options?: { longCellChars?: nu
                 exampleGroupLine: blockIdx === 0 ? 8 : (12 + half),
                 exampleRowIndex: rowInBlock,
                 exampleLabel: `${tokenCell} | ${payloadCell.slice(0, 24)}`,
-                exampleColumns: ['token', 'payload'],
+                exampleColumns: ['record_id', 'payload'],
                 exampleValues: [tokenCell, payloadCell],
-                exampleRowValues: `token=${tokenCell} | payload=${payloadCell}`,
+                exampleRowValues: `record_id=${tokenCell} | payload=${payloadCell}`,
                 isOutlineExample: true,
                 line
             }
@@ -105,6 +105,7 @@ interface SyntheticDomHarness {
     appClasses: Set<string>;
     getMainHtml(): string;
     getToolbarHtml(): string;
+    getOutputHtml(): string;
     postedToHost: any[];
     focusedRowKeys: string[];
     setInnerWidth(width: number): void;
@@ -253,6 +254,7 @@ function mountInspectorClientInSandbox(initialSnapshot: InspectorSnapshot, initi
         appClasses,
         getMainHtml: () => mainHtml,
         getToolbarHtml: () => toolbarHtml,
+        getOutputHtml: () => outputHtml,
         postedToHost,
         focusedRowKeys,
         setInnerWidth(width: number) {
@@ -559,6 +561,65 @@ suite('Large Examples & Scenario Table Optimization Test Suite', () => {
             harness.dispatchWindowEvent('unload');
             harness.flushTimers();
             assert.ok(harness.appClasses.has('layout-compact'), 'Unload must clear pending debounced resize timer');
+        } finally {
+            store.dispose();
+        }
+    });
+
+    test('Failures keyboard navigation focuses the newly selected row across pages and Output Drawer copy avoids HTML data-text duplication', () => {
+        const store = buildLargeOutlineStore(60, { failEvery: 1 });
+        try {
+            const run = store.getSelectedRun()!;
+            store.applyEvent({
+                type: 'output_appended',
+                runId: run.id,
+                text: 'STREAM_OUTPUT_SENTINEL_LINE_1\n'
+            });
+            store.setShowOutput(true);
+            // Select last failure on page 1 (index 49 -> 0-based 49 of 60)
+            const row49 = run.scenarios[49];
+            const row50 = run.scenarios[50];
+            store.selectScenario(row49.id, 'failures');
+
+            const snap = buildInspectorSnapshot(store, undefined, true);
+            const harness = mountInspectorClientInSandbox(snap, 1280);
+
+            // Output Drawer Copy button uses lazy data-copy-source instead of duplicating raw output in data-text
+            const outHtml = harness.getOutputHtml();
+            assert.ok(outHtml.includes('data-copy-source="execution-output"'), 'Output Drawer Copy button must use lazy data-copy-source');
+            assert.strictEqual(outHtml.includes('data-text="STREAM_OUTPUT_SENTINEL_LINE_1'), false, 'Output Drawer must not duplicate raw output into data-text attribute');
+
+            // Clicking lazy Copy button resolves live run.output
+            const copyTarget = Object.assign(
+                makeFakeActionTarget({
+                    'data-action': 'copy-text',
+                    'data-label': 'Execution output',
+                    'data-copy-source': 'execution-output'
+                }),
+                { classList: { add: () => {}, remove: () => {} } }
+            );
+            harness.dispatchDocumentEvent('click', {
+                target: copyTarget
+            });
+            const copyMsg = harness.postedToHost.filter(m => m.type === 'copyText').pop();
+            assert.ok(copyMsg && typeof copyMsg.text === 'string' && copyMsg.text.includes('STREAM_OUTPUT_SENTINEL_LINE_1'));
+
+            // ArrowDown from failure #50 (page 1) moves to failure #51 (page 2) and focuses its row key
+            harness.focusedRowKeys.length = 0;
+            let prevented = false;
+            harness.dispatchDocumentEvent('keydown', {
+                key: 'ArrowDown',
+                target: { tagName: 'BUTTON', isContentEditable: false, closest: () => null },
+                preventDefault: () => { prevented = true; }
+            });
+            assert.strictEqual(prevented, true);
+            const lastSelect = harness.postedToHost.filter(m => m.type === 'selectScenario').pop();
+            assert.strictEqual(lastSelect.scenarioId, row50.id);
+            assert.strictEqual(
+                harness.focusedRowKeys.pop(),
+                row50.id,
+                'Failures ArrowDown navigation must focus the newly selected failure row across page boundary'
+            );
         } finally {
             store.dispose();
         }

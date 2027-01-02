@@ -6,7 +6,7 @@ Gherkin PowerTools automatically indexes your Python step definitions and makes 
 
 **How it works:**
 
-The extension watches your workspace for `.py` files matching your configured globs and builds an in-memory symbol cache. To ensure VS Code starts instantly, indexing is **deferred by ~2 seconds** after activation — you won't see any startup slowdown. The cache updates **reactively** after that — add a new step function, and IntelliSense reflects it within seconds without reloading.
+The extension watches your workspace for `.py` files matching your configured globs and builds an in-memory symbol cache. To ensure VS Code starts instantly, indexing is **deferred by ~2 seconds** after activation so you won't see any startup slowdown. The cache updates **reactively** after that: add a new step function, and IntelliSense reflects it within seconds without reloading.
 
 **Default step globs:**
 
@@ -31,6 +31,11 @@ You can also configure it manually in your `.vscode/settings.json` or centrally 
 **Native Behave configuration auto-discovery:**
 
 Gherkin PowerTools automatically reads `behave.ini`, `.behaverc`, `setup.cfg` (`[behave]`), and `pyproject.toml` (`[tool.behave]`) in your workspace root and enriches step discovery with any configured feature `paths` (`<path>/steps/**/*.py`).
+
+**`pytest-bdd` static discovery (zero execution):**
+
+For `pytest-bdd` projects, Gherkin PowerTools statically discovers `@scenario(...)` / `scenarios(...)` bindings, `bdd_features_base_dir` from `pyproject.toml` / `pytest.ini` / `setup.cfg` / `tox.ini`, `conftest.py` fixture hierarchies, and `literal` / `parse` / `cfparse` / `re` step matchers without importing or executing workspace Python code.
+In mixed Behave + `pytest-bdd` workspaces, set `"gherkinPowerTools.framework"` per folder (`"auto"`, `"behave"`, or `"pytest-bdd"`).
 
 **Exclusions:**
 

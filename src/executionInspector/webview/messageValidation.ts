@@ -12,7 +12,7 @@ import {
     validateBoundedId,
     validateBoundedLine
 } from '../../webview/messagingPrimitives';
-import { InspectorHostMessage, InspectorSnapshot, InspectorWebviewMessage } from './types';
+import { InspectorHostMessage, InspectorScenarioView, InspectorSnapshot, InspectorWebviewMessage } from './types';
 
 export const INSPECTOR_PROTOCOL_VERSION = WEBVIEW_PROTOCOL_VERSION;
 export const MAX_INSPECTOR_PAYLOAD_BYTES = DEFAULT_MAX_WEBVIEW_PAYLOAD_BYTES;
@@ -30,6 +30,8 @@ export const ALLOWED_INSPECTOR_MESSAGE_TYPES: ReadonlySet<InspectorWebviewMessag
     'openSource',
     'openStepImplementation',
     'resolveStepImpl',
+    'requestScenarioDetail',
+    'requestRunOutput',
     'copyText',
     'rerunScenario',
     'rerunFailed',
@@ -56,7 +58,7 @@ export const ALLOWED_INSPECTOR_HOST_COMMANDS: Readonly<Record<
     openTestingView: 'workbench.view.testing.focus',
     openExecutionSidebar: 'workbench.view.extension.gherkinExecution',
     openNativeOutput: 'testing.showMostRecentOutput',
-    openManageTrust: 'workbench.action.manageTrust',
+    openManageTrust: 'workbench.trust.manage',
     openDiagnostics: 'gherkinPowerTools.diagnoseWorkspace',
     openExecutionSettings: 'workbench.action.openSettings'
 });
@@ -86,6 +88,8 @@ const SYNC_UI_KEYS = new Set(['protocolVersion', 'type', 'uiState']);
 const TOGGLE_OUTPUT_KEYS = new Set(['protocolVersion', 'type', 'showOutput']);
 const OPEN_SOURCE_KEYS = new Set(['protocolVersion', 'type', 'uri', 'line']);
 const STEP_TARGET_KEYS = new Set(['protocolVersion', 'type', 'runId', 'scenarioId', 'stepId']);
+const REQUEST_SCENARIO_DETAIL_KEYS = new Set(['protocolVersion', 'type', 'runId', 'revision', 'scenarioId']);
+const REQUEST_RUN_OUTPUT_KEYS = new Set(['protocolVersion', 'type', 'runId', 'revision']);
 const COPY_TEXT_KEYS = new Set(['protocolVersion', 'type', 'text', 'label']);
 const SCENARIO_TARGET_KEYS = new Set(['protocolVersion', 'type', 'runId', 'scenarioId']);
 
@@ -304,6 +308,21 @@ export function validateInspectorMessage(
                 sanitized.outputScope = rawUi.outputScope as InspectorUiState['outputScope'];
                 acceptedCount++;
             }
+            if (isPlainRecord(rawUi.collapsedSections)) {
+                const rawCol = rawUi.collapsedSections;
+                const cleanCol: NonNullable<InspectorUiState['collapsedSections']> = {};
+                let colCount = 0;
+                for (const key of ['map', 'failed', 'features', 'perf'] as const) {
+                    if (typeof rawCol[key] === 'boolean') {
+                        cleanCol[key] = rawCol[key] as boolean;
+                        colCount++;
+                    }
+                }
+                if (colCount > 0) {
+                    sanitized.collapsedSections = cleanCol;
+                    acceptedCount++;
+                }
+            }
             if (typeof rawUi.outputSearch === 'string' && rawUi.outputSearch.length <= MAX_FILTER_STRING_LENGTH && !hasControlChars(rawUi.outputSearch)) {
                 sanitized.outputSearch = rawUi.outputSearch;
                 acceptedCount++;
@@ -367,6 +386,38 @@ export function validateInspectorMessage(
             });
         }
 
+        case 'requestScenarioDetail': {
+            if (!hasOnlyAllowedKeys(raw, REQUEST_SCENARIO_DETAIL_KEYS)) {
+                return undefined;
+            }
+            const runId = validateBoundedId(raw.runId, MAX_RUN_ID_LENGTH);
+            const scenarioId = validateBoundedId(raw.scenarioId, MAX_ENTITY_ID_LENGTH);
+            if (!runId || !scenarioId || !isValidHostVersion(raw.revision) || raw.revision > 1_000_000_000) {
+                return undefined;
+            }
+            return withVersion({
+                type: 'requestScenarioDetail',
+                runId,
+                revision: raw.revision,
+                scenarioId
+            });
+        }
+
+        case 'requestRunOutput': {
+            if (!hasOnlyAllowedKeys(raw, REQUEST_RUN_OUTPUT_KEYS)) {
+                return undefined;
+            }
+            const runId = validateBoundedId(raw.runId, MAX_RUN_ID_LENGTH);
+            if (!runId || !isValidHostVersion(raw.revision) || raw.revision > 1_000_000_000) {
+                return undefined;
+            }
+            return withVersion({
+                type: 'requestRunOutput',
+                runId,
+                revision: raw.revision
+            });
+        }
+
         case 'copyText': {
             if (!hasOnlyAllowedKeys(raw, COPY_TEXT_KEYS)) {
                 return undefined;
@@ -417,7 +468,10 @@ export function validateInspectorMessage(
 const HOST_SNAPSHOT_KEYS = new Set(['protocolVersion', 'type', 'version', 'payload']);
 const HOST_SELECTION_PATCH_KEYS = new Set(['protocolVersion', 'type', 'version', 'selection', 'isExecutionSidebarVisible']);
 const HOST_OUTPUT_PATCH_KEYS = new Set(['protocolVersion', 'type', 'version', 'runId', 'outputDelta', 'scenarioId', 'scenarioOutputDelta']);
+const HOST_SCENARIO_DETAIL_PATCH_KEYS = new Set(['protocolVersion', 'type', 'version', 'runId', 'revision', 'scenario']);
+const HOST_RUN_OUTPUT_PATCH_KEYS = new Set(['protocolVersion', 'type', 'version', 'runId', 'revision', 'output', 'outputTruncated', 'outputOmittedChars']);
 const MAX_OUTPUT_PATCH_CHARS = 128 * 1024;
+const MAX_RUN_OUTPUT_PATCH_CHARS = 4 * 1024 * 1024;
 
 function isValidHostVersion(value: unknown): value is number {
     return typeof value === 'number' && Number.isInteger(value) && value >= 1;
@@ -501,6 +555,50 @@ export function validateInspectorHostMessage(raw: unknown): InspectorHostMessage
             outputDelta: raw.outputDelta,
             ...(scenarioId !== undefined ? { scenarioId } : {}),
             ...(raw.scenarioOutputDelta !== undefined ? { scenarioOutputDelta: raw.scenarioOutputDelta } : {})
+        };
+    }
+
+    if (raw.type === 'scenario_detail_patch') {
+        if (!hasOnlyAllowedKeys(raw, HOST_SCENARIO_DETAIL_PATCH_KEYS) || !isValidHostVersion(raw.version) || !isValidHostVersion(raw.revision)) {
+            return undefined;
+        }
+        const runId = validateBoundedId(raw.runId, MAX_RUN_ID_LENGTH);
+        if (!runId || !isPlainRecord(raw.scenario) || !validateBoundedId(raw.scenario.id, MAX_ENTITY_ID_LENGTH) || !Array.isArray(raw.scenario.steps)) {
+            return undefined;
+        }
+        return {
+            protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+            type: 'scenario_detail_patch',
+            version: raw.version,
+            runId,
+            revision: raw.revision,
+            scenario: raw.scenario as unknown as InspectorScenarioView
+        };
+    }
+
+    if (raw.type === 'run_output_patch') {
+        if (!hasOnlyAllowedKeys(raw, HOST_RUN_OUTPUT_PATCH_KEYS) || !isValidHostVersion(raw.version) || !isValidHostVersion(raw.revision)) {
+            return undefined;
+        }
+        const runId = validateBoundedId(raw.runId, MAX_RUN_ID_LENGTH);
+        if (!runId || typeof raw.output !== 'string' || raw.output.length > MAX_RUN_OUTPUT_PATCH_CHARS) {
+            return undefined;
+        }
+        if (raw.outputTruncated !== undefined && typeof raw.outputTruncated !== 'boolean') {
+            return undefined;
+        }
+        if (raw.outputOmittedChars !== undefined && (typeof raw.outputOmittedChars !== 'number' || !Number.isFinite(raw.outputOmittedChars) || raw.outputOmittedChars < 0)) {
+            return undefined;
+        }
+        return {
+            protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+            type: 'run_output_patch',
+            version: raw.version,
+            runId,
+            revision: raw.revision,
+            output: raw.output,
+            ...(raw.outputTruncated !== undefined ? { outputTruncated: raw.outputTruncated } : {}),
+            ...(raw.outputOmittedChars !== undefined ? { outputOmittedChars: raw.outputOmittedChars } : {})
         };
     }
 

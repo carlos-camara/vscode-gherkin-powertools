@@ -440,4 +440,74 @@ suite('Scenario Outline Parameter Insights', () => {
             store.dispose();
         }
     });
+
+    test('Parameter filter reconciles mixed-case values exactly with parameter bucket counts', () => {
+        const store = new ExecutionResultStore();
+        try {
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'case-param-run',
+                framework: 'behave',
+                mode: 'run',
+                name: 'Case Sensitivity Suite',
+                workspaceId: 'file:///workspace/shop',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 3,
+                timestamp: 1000
+            });
+            const rows = [
+                { vals: ['Gold'], status: 'failed' as const },
+                { vals: ['gold'], status: 'passed' as const },
+                { vals: ['gold'], status: 'passed' as const }
+            ];
+            rows.forEach((r, idx) => {
+                store.applyEvent({
+                    type: 'scenario_started',
+                    runId: 'case-param-run',
+                    scenarioId: `file:///workspace/shop/c.feature#scenario:5#row:${idx}`,
+                    featureId: 'file:///workspace/shop/c.feature',
+                    featureName: 'Tiers',
+                    featureUri: 'file:///workspace/shop/c.feature',
+                    line: 10 + idx,
+                    scenarioName: 'Check tier',
+                    isOutlineExample: true,
+                    exampleGroup: 'Tiers',
+                    exampleGroupIndex: 0,
+                    exampleGroupLine: 8,
+                    exampleRowIndex: idx,
+                    exampleColumns: ['tier'],
+                    exampleValues: r.vals,
+                    exampleLabel: r.vals[0],
+                    timestamp: 1010 + idx
+                });
+                store.applyEvent({
+                    type: 'scenario_finished',
+                    runId: 'case-param-run',
+                    scenarioId: `file:///workspace/shop/c.feature#scenario:5#row:${idx}`,
+                    status: r.status,
+                    durationMs: 15,
+                    endTime: 1030 + idx
+                });
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'case-param-run', status: 'failed', timestamp: 1100 });
+            store.selectTab('timeline', 'file:///workspace/shop/c.feature#scenario:5#row:0');
+
+            const snapshot = buildInspectorSnapshot(store);
+            const harness = loadOutlineWebviewHarness(snapshot);
+            const run = snapshot.selectedRun!;
+            const selected = run.scenarios[0];
+
+            // Mount initial outline key before applying parameter filter
+            harness.renderOutlineResultsCard(run, selected);
+
+            harness.ui.outlineInsightParam = 'tier';
+            harness.ui.outlineParamFilter = { param: 'tier', value: 'Gold' };
+            const html = harness.renderOutlineResultsCard(run, selected);
+            assert.ok(html.includes('1 of 3 rows'), 'Filtering for "Gold" must match only the 1 exact-case row, not lowercase "gold"');
+            assert.ok(html.includes('data-param-name="tier" data-param-value="Gold" aria-pressed="true"'));
+            assert.ok(html.includes('data-param-name="tier" data-param-value="gold" aria-pressed="false"'));
+        } finally {
+            store.dispose();
+        }
+    });
 });

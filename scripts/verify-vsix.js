@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const { readZipEntries } = require('./verify-reproducible-build');
 
 const CONFIG = {
@@ -17,12 +17,16 @@ const CONFIG = {
         'extension/assets/logo-transparent.png',
         'extension/assets/execution-inspector.svg',
         'extension/assets/vscode_behave_formatter.py',
+        'extension/assets/vscode_pytest_bdd_collector.py',
+        'extension/assets/vscode_pytest_bdd_reporter.py',
         'extension/assets/vendor/chart.umd.min.js',
         'extension/gherkin-powertools.schema.json',
         'extension/schemas/suppressions.schema.json'
     ],
     allowedPythonFiles: [
-        'extension/assets/vscode_behave_formatter.py'
+        'extension/assets/vscode_behave_formatter.py',
+        'extension/assets/vscode_pytest_bdd_collector.py',
+        'extension/assets/vscode_pytest_bdd_reporter.py'
     ],
     allowedWebviewAssets: [
         'extension/assets/vendor/chart.umd.min.js'
@@ -47,6 +51,8 @@ const CONFIG = {
         'extension/assets/logo-transparent.png',
         'extension/assets/execution-inspector.svg',
         'extension/assets/vscode_behave_formatter.py',
+        'extension/assets/vscode_pytest_bdd_collector.py',
+        'extension/assets/vscode_pytest_bdd_reporter.py',
         'extension/assets/vendor/chart.umd.min.js'
     ],
     forbiddenPatterns: [
@@ -75,8 +81,10 @@ const CONFIG = {
     ],
     secretContentPatterns: [
         { name: 'Private Key Block', pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
-        { name: 'GitHub Personal Access Token', pattern: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
-        { name: 'AWS Access Key ID', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
+        { name: 'GitHub Personal Access Token', pattern: /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+        { name: 'GitLab Personal Access Token', pattern: /\bglpat-[A-Za-z0-9_-]{16,}\b/ },
+        { name: 'npm Access Token', pattern: /\bnpm_[A-Za-z0-9]{20,}\b/ },
+        { name: 'AWS Access Key ID', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
         { name: 'Slack API Token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
         { name: 'Live API Secret Key', pattern: /\bsk-live-[A-Za-z0-9_-]{16,}\b/ },
         { name: 'Embedded Database Credentials', pattern: /\b(?:postgres|postgresql|mysql|mongodb|redis):\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i }
@@ -246,6 +254,89 @@ function extractZip(zipPath, targetDir) {
 }
 
 /**
+ * Validates bundled runtime Python plugins inside an extracted VSIX directory
+ * for versioned protocol constants, dedicated channel env vars, and absence of
+ * global plugin registration or package auto-installation.
+ */
+function validateBundledPythonPlugins(extractedDir) {
+    const violations = [];
+    const forbiddenGlobalPatterns = [
+        { name: 'pytest11 entry-point registration', pattern: /\bpytest11\b/i },
+        { name: 'setuptools entry_points registration', pattern: /\bentry_points\s*=/i },
+        { name: 'pip install invocation', pattern: /\bpip\s+install\b/i },
+        { name: 'sitecustomize/usercustomize hook', pattern: /\b(?:site|user)customize\b/i }
+    ];
+
+    const pytestPluginSpecs = [
+        {
+            relPath: 'extension/assets/vscode_pytest_bdd_collector.py',
+            expectedEnvVar: 'GHERKIN_POWERTOOLS_COLLECTION_REPORT',
+            expectedSchemaVersion: 1
+        },
+        {
+            relPath: 'extension/assets/vscode_pytest_bdd_reporter.py',
+            expectedEnvVar: 'GHERKIN_POWERTOOLS_PYTEST_EVENTS',
+            expectedSchemaVersion: 1
+        }
+    ];
+
+    for (const spec of pytestPluginSpecs) {
+        const pluginPath = findExistingCaseInsensitive(extractedDir, spec.relPath);
+        if (!pluginPath) {
+            continue;
+        }
+        const source = fs.readFileSync(pluginPath, 'utf8');
+        const schemaMatch = source.match(/^\s*SCHEMA_VERSION\s*=\s*(\d+)\s*$/m);
+        if (!schemaMatch || Number(schemaMatch[1]) !== spec.expectedSchemaVersion) {
+            violations.push({
+                type: 'Invalid Bundled Python Plugin Protocol',
+                file: spec.relPath,
+                description: `Bundled plugin must declare SCHEMA_VERSION = ${spec.expectedSchemaVersion}`
+            });
+        }
+        if (!source.includes(spec.expectedEnvVar)) {
+            violations.push({
+                type: 'Invalid Bundled Python Plugin Protocol',
+                file: spec.relPath,
+                description: `Bundled plugin is missing dedicated channel env var "${spec.expectedEnvVar}"`
+            });
+        }
+        if (!source.includes('GHERKIN_POWERTOOLS_CHANNEL_NONCE')) {
+            violations.push({
+                type: 'Invalid Bundled Python Plugin Protocol',
+                file: spec.relPath,
+                description: 'Bundled plugin is missing per-invocation channel nonce support ("GHERKIN_POWERTOOLS_CHANNEL_NONCE")'
+            });
+        }
+        for (const rule of forbiddenGlobalPatterns) {
+            if (rule.pattern.test(source)) {
+                violations.push({
+                    type: 'Forbidden Global Plugin Registration',
+                    file: spec.relPath,
+                    description: `Bundled plugin must not contain ${rule.name}`
+                });
+            }
+        }
+    }
+
+    const behavePath = findExistingCaseInsensitive(extractedDir, 'extension/assets/vscode_behave_formatter.py');
+    if (behavePath) {
+        const source = fs.readFileSync(behavePath, 'utf8');
+        for (const rule of forbiddenGlobalPatterns) {
+            if (rule.pattern.test(source)) {
+                violations.push({
+                    type: 'Forbidden Global Plugin Registration',
+                    file: 'extension/assets/vscode_behave_formatter.py',
+                    description: `Bundled formatter must not contain ${rule.name}`
+                });
+            }
+        }
+    }
+
+    return violations;
+}
+
+/**
  * Audits an extracted VSIX directory against the strict asset allowlist,
  * hidden-file rules, Python-script and webview-asset rules, secret content
  * scanner, license verification, manifest integrity, and size thresholds.
@@ -406,6 +497,11 @@ function auditExtractedDirectory(extractedDir, options = {}) {
         }
     }
 
+    // Validate bundled Python runtime plugins (versioned protocol + no global registration)
+    for (const pyViolation of validateBundledPythonPlugins(extractedDir)) {
+        addViolation(pyViolation.type, pyViolation.file, pyViolation.description);
+    }
+
     // Check primary license file (LICENSE / LICENSE.txt / LICENSE.md) exists and has real license text
     const licenseCandidate =
         findExistingCaseInsensitive(extractedDir, 'extension/LICENSE') ||
@@ -426,7 +522,7 @@ function auditExtractedDirectory(extractedDir, options = {}) {
     const noticesPath = findExistingCaseInsensitive(extractedDir, 'extension/THIRD_PARTY_NOTICES.txt');
     if (noticesPath) {
         const noticesText = fs.readFileSync(noticesPath, 'utf8');
-        for (const requiredNotice of ['@cucumber/gherkin', 'fast-glob', 'Chart.js']) {
+        for (const requiredNotice of ['@cucumber/gherkin', '@cucumber/messages', 'fast-glob', 'Chart.js']) {
             if (!noticesText.includes(requiredNotice)) {
                 addViolation('Incomplete Third-Party Notices', 'extension/THIRD_PARTY_NOTICES.txt', `Missing third-party license notice for bundled component "${requiredNotice}"`);
             }
@@ -520,13 +616,32 @@ if (require.main === module) {
 
     try {
         if (!vsixFile) {
+            const rootPkgPath = path.resolve(process.cwd(), 'package.json');
+            const expectedVersion = fs.existsSync(rootPkgPath)
+                ? JSON.parse(fs.readFileSync(rootPkgPath, 'utf8')).version
+                : null;
             const vsixFiles = fs.readdirSync(process.cwd()).filter(f => f.endsWith('.vsix'));
-            if (vsixFiles.length > 0) {
-                vsixFile = path.resolve(process.cwd(), vsixFiles[0]);
+            const matchingVersionVsix = expectedVersion
+                ? vsixFiles.find(f => f.includes(`-${expectedVersion}.vsix`))
+                : undefined;
+            if (matchingVersionVsix) {
+                vsixFile = path.resolve(process.cwd(), matchingVersionVsix);
             } else {
-                console.log('📦 No VSIX file provided. Packaging a temporary VSIX for verification...');
+                console.log('📦 No matching VSIX file provided. Packaging a temporary VSIX for verification...');
                 vsixFile = path.resolve(process.cwd(), 'temp-verification-package.vsix');
-                execSync(`npx vsce package --out "${vsixFile}"`, { stdio: 'inherit' });
+                const localVsce = path.resolve(process.cwd(), 'node_modules', '@vscode', 'vsce', 'vsce');
+                if (fs.existsSync(localVsce)) {
+                    execFileSync(process.execPath, [localVsce, 'package', '--no-dependencies', '--out', vsixFile], {
+                        stdio: 'inherit',
+                        shell: false
+                    });
+                } else {
+                    const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+                    execFileSync(npxBin, ['vsce', 'package', '--no-dependencies', '--out', vsixFile], {
+                        stdio: 'inherit',
+                        shell: false
+                    });
+                }
                 createdTempPackage = true;
             }
         } else {
@@ -571,6 +686,7 @@ if (require.main === module) {
 module.exports = {
     verifyVsix,
     auditExtractedDirectory,
+    validateBundledPythonPlugins,
     scanContentForSecrets,
     isHiddenArchivePath,
     getManifestWalkthroughFiles,

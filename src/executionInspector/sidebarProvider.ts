@@ -95,7 +95,7 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
                         tooltip: 'This workspace is untrusted. Trust the workspace to run or debug Gherkin tests.',
                         iconPath: new vscode.ThemeIcon('shield', new vscode.ThemeColor('editorWarning.foreground')),
                         command: {
-                            command: 'workbench.action.manageTrust',
+                            command: 'workbench.trust.manage',
                             title: 'Manage Workspace Trust'
                         },
                         contextValue: 'restrictedWorkspaceNotice'
@@ -653,6 +653,7 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     private readonly _onDidChangeVisibility = new vscode.EventEmitter<boolean>();
     public readonly onDidChangeVisibility = this._onDidChangeVisibility.event;
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    private badgeTimer: ReturnType<typeof setTimeout> | undefined;
     private visibilityTimer: ReturnType<typeof setTimeout> | undefined;
     private lastVisible = false;
     private disposed = false;
@@ -711,18 +712,24 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
             this.currentView.onDidChangeVisibility(handleVisibilityChange),
             this.analysisView.onDidChangeVisibility(handleVisibilityChange),
             this.recentView.onDidChangeVisibility(handleVisibilityChange),
-            store.onDidChange(() => {
+            store.onDidChange((event) => {
                 if (this.isVisible()) {
-                    this.scheduleRefresh();
+                    if (event.isTerminalTransition || event.kind === 'run_added' || event.kind === 'history_cleared') {
+                        this.refreshImmediate();
+                    } else {
+                        this.scheduleRefresh();
+                    }
+                } else if (event.isTerminalTransition || event.kind === 'run_added' || event.kind === 'history_cleared') {
+                    this.flushBadgeImmediate();
                 } else {
-                    this.updateBadge();
+                    this.scheduleBadgeUpdate();
                 }
             }),
             store.onDidChangeSelection(() => {
                 if (this.isVisible()) {
                     this.refreshImmediate();
                 } else {
-                    this.updateBadge();
+                    this.flushBadgeImmediate();
                 }
             })
         );
@@ -742,10 +749,37 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
             clearTimeout(this.refreshTimer);
             this.refreshTimer = undefined;
         }
+        if (this.badgeTimer) {
+            clearTimeout(this.badgeTimer);
+            this.badgeTimer = undefined;
+        }
         this.currentProvider.refresh();
         this.analysisProvider.refresh();
         this.recentProvider.refresh();
         this.updateBadge();
+    }
+
+    private flushBadgeImmediate(): void {
+        if (this.disposed) {
+            return;
+        }
+        if (this.badgeTimer) {
+            clearTimeout(this.badgeTimer);
+            this.badgeTimer = undefined;
+        }
+        this.updateBadge();
+    }
+
+    private scheduleBadgeUpdate(): void {
+        if (this.disposed || this.badgeTimer) {
+            return;
+        }
+        this.badgeTimer = setTimeout(() => {
+            this.badgeTimer = undefined;
+            if (!this.disposed) {
+                this.updateBadge();
+            }
+        }, this.throttleMs);
     }
 
     private scheduleRefresh(): void {
@@ -789,12 +823,14 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     public getLifecycleResourceCounts(): Readonly<{
         disposed: boolean;
         hasRefreshTimer: boolean;
+        hasBadgeTimer: boolean;
         hasVisibilityTimer: boolean;
         activeDisposables: number;
     }> {
         return Object.freeze({
             disposed: this.disposed,
             hasRefreshTimer: this.refreshTimer !== undefined,
+            hasBadgeTimer: this.badgeTimer !== undefined,
             hasVisibilityTimer: this.visibilityTimer !== undefined,
             activeDisposables: this.disposables.length
         });
@@ -808,6 +844,10 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         if (this.refreshTimer) {
             clearTimeout(this.refreshTimer);
             this.refreshTimer = undefined;
+        }
+        if (this.badgeTimer) {
+            clearTimeout(this.badgeTimer);
+            this.badgeTimer = undefined;
         }
         if (this.visibilityTimer) {
             clearTimeout(this.visibilityTimer);

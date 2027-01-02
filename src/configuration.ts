@@ -1,3 +1,4 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
@@ -17,7 +18,18 @@ import {
 
 export type { ConfigLoadErrorCategory, ConfigLoadStatus, ConfigValidationError, ProjectConfiguration };
 
-interface Configuration {
+export type ConfiguredFrameworkId = 'auto' | 'behave' | 'pytest-bdd';
+
+export interface PytestProjectConfiguration {
+    rootDir: string;
+    configFile: string;
+    pythonInterpreter: string;
+    additionalArguments: string[];
+}
+
+export interface Configuration {
+    framework: ConfiguredFrameworkId;
+    featureRoots: string[];
     indentation: { steps: number; };
     tables: { alignToKeyword: boolean; };
     docStrings: { alignToKeyword: boolean; formatJson: 'tagged' | 'auto' | 'off'; };
@@ -27,7 +39,23 @@ interface Configuration {
     linter: { enabled: boolean; enabledRules: string[]; };
     rules: Record<string, RuleConfigValue>;
     behave: { stepGlobs: string[]; ignoreGlobs: string[]; additionalArguments: string[]; execution: { executable: string; arguments: string[] }; localExecutable?: string; };
+    pytest: PytestProjectConfiguration;
     featureGlobs: string[];
+}
+
+export interface EffectivePytestProjectConfig {
+    readonly configuredFramework: ConfiguredFrameworkId;
+    readonly frameworkOverride: 'behave' | 'pytest-bdd' | undefined;
+    readonly featureRoots: readonly string[];
+    readonly effectiveFeatureGlobs: readonly string[];
+    readonly rootDir: string;
+    readonly resolvedRootDir: string | undefined;
+    readonly configFile: string;
+    readonly resolvedConfigFile: string | undefined;
+    readonly pythonInterpreter: string | undefined;
+    readonly invalidPythonInterpreterReason?: string;
+    readonly additionalArguments: readonly string[];
+    readonly executionOverridesAllowed: boolean;
 }
 
 import { DEFAULT_CONFIG, DEFAULT_RULE_CONFIG } from './defaults';
@@ -61,6 +89,8 @@ export type ConfigError = ConfigValidationError;
 
 const VALID_ROOT_SECTIONS = [
     'profile',
+    'framework',
+    'featureRoots',
     'indentation',
     'tables',
     'docStrings',
@@ -69,8 +99,183 @@ const VALID_ROOT_SECTIONS = [
     'formatter',
     'linter',
     'rules',
-    'behave'
+    'behave',
+    'pytest'
 ] as const;
+
+export const VALID_FRAMEWORK_IDS = ['auto', 'behave', 'pytest-bdd'] as const;
+
+const CONFIG_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+const CONFIG_EXEC_METACHAR_RE = /[;&|<>`$]/;
+
+function isConfiguredFrameworkId(value: unknown): value is ConfiguredFrameworkId {
+    return typeof value === 'string' && (VALID_FRAMEWORK_IDS as readonly string[]).includes(value);
+}
+
+function isSafeRelativeWorkspacePath(raw: unknown, allowEmpty: boolean): raw is string {
+    if (typeof raw !== 'string') {
+        return false;
+    }
+    if (CONFIG_CONTROL_CHAR_RE.test(raw)) {
+        return false;
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+        return allowEmpty;
+    }
+    if (
+        trimmed.startsWith('/') ||
+        trimmed.startsWith('\\') ||
+        /^[A-Za-z]:[\\/]/.test(trimmed)
+    ) {
+        return false;
+    }
+    const segments = trimmed.replace(/\\/g, '/').split('/');
+    let depth = 0;
+    for (const seg of segments) {
+        if (!seg || seg === '.') {
+            continue;
+        }
+        if (seg === '..') {
+            depth--;
+            if (depth < 0) {
+                return false;
+            }
+        } else {
+            depth++;
+        }
+    }
+    return true;
+}
+
+function isSafeConfiguredInterpreter(raw: unknown): raw is string {
+    if (typeof raw !== 'string') {
+        return false;
+    }
+    if (CONFIG_CONTROL_CHAR_RE.test(raw)) {
+        return false;
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+        return true;
+    }
+    return !CONFIG_EXEC_METACHAR_RE.test(trimmed);
+}
+
+function isSafeArgumentsArray(raw: unknown): raw is string[] {
+    return Array.isArray(raw) && raw.every(item => typeof item === 'string' && !CONFIG_CONTROL_CHAR_RE.test(item));
+}
+
+/**
+ * Normalizes a workspace-relative feature root directory into forward-slash
+ * canonical form (`"features"`, `"tests/bdd"`, or `"."`).
+ */
+export function normalizeFeatureRootPath(raw: string): string {
+    const posix = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    return posix.length === 0 ? '.' : posix;
+}
+
+/**
+ * Derives effective feature discovery globs from configured `featureRoots`.
+ * When `featureRoots` is empty, preserves `fallbackFeatureGlobs` (legacy
+ * default `["**\/*.feature"]`) unchanged.
+ */
+export function buildFeatureGlobsFromRoots(
+    featureRoots: readonly string[] | undefined,
+    fallbackFeatureGlobs?: readonly string[]
+): string[] {
+    if (featureRoots && featureRoots.length > 0) {
+        const globs: string[] = [];
+        for (const root of featureRoots) {
+            if (!isSafeRelativeWorkspacePath(root, false)) {
+                continue;
+            }
+            const normalized = normalizeFeatureRootPath(root);
+            const pattern = normalized === '.' ? '**/*.feature' : `${normalized}/**/*.feature`;
+            if (!globs.includes(pattern)) {
+                globs.push(pattern);
+            }
+        }
+        if (globs.length > 0) {
+            return globs;
+        }
+    }
+    if (fallbackFeatureGlobs && fallbackFeatureGlobs.length > 0) {
+        return [...fallbackFeatureGlobs];
+    }
+    return ['**/*.feature'];
+}
+
+/**
+ * Projects a resolved `Configuration` into a deterministic, immutable
+ * project-scoped `pytest-bdd` configuration view. Never copies Behave
+ * arguments into pytest and respects Workspace Trust (`executionOverridesAllowed`).
+ */
+export function resolveEffectivePytestProjectConfig(
+    config: Pick<Configuration, 'framework' | 'featureRoots' | 'featureGlobs' | 'pytest'>,
+    workspaceRootPath?: string,
+    options?: { executionOverridesAllowed?: boolean }
+): EffectivePytestProjectConfig {
+    const executionOverridesAllowed = options?.executionOverridesAllowed !== false;
+    const configuredFramework: ConfiguredFrameworkId = isConfiguredFrameworkId(config.framework)
+        ? config.framework
+        : 'auto';
+    const frameworkOverride = configuredFramework === 'auto' ? undefined : configuredFramework;
+
+    const normalizedFeatureRoots = Array.from(
+        new Set(
+            (config.featureRoots ?? [])
+                .filter(root => isSafeRelativeWorkspacePath(root, false))
+                .map(normalizeFeatureRootPath)
+        )
+    );
+    const effectiveFeatureGlobs = buildFeatureGlobsFromRoots(normalizedFeatureRoots, config.featureGlobs);
+
+    const rawRootDir = executionOverridesAllowed && isSafeRelativeWorkspacePath(config.pytest?.rootDir, true)
+        ? config.pytest.rootDir.trim()
+        : '';
+    const rawConfigFile = executionOverridesAllowed && isSafeRelativeWorkspacePath(config.pytest?.configFile, true)
+        ? config.pytest.configFile.trim()
+        : '';
+    const trimmedConfiguredInterpreter =
+        typeof config.pytest?.pythonInterpreter === 'string'
+            ? config.pytest.pythonInterpreter.trim()
+            : '';
+    const isConfiguredInterpreterSafe = isSafeConfiguredInterpreter(config.pytest?.pythonInterpreter);
+    const rawInterpreter = executionOverridesAllowed && isConfiguredInterpreterSafe
+        ? trimmedConfiguredInterpreter
+        : '';
+    const invalidPythonInterpreterReason =
+        executionOverridesAllowed && trimmedConfiguredInterpreter.length > 0 && !isConfiguredInterpreterSafe
+            ? 'Configured "gherkinPowerTools.pytest.pythonInterpreter" contains disallowed shell metacharacters or control characters. Point directly to a single Python executable binary.'
+            : undefined;
+    const rawArgs = executionOverridesAllowed && isSafeArgumentsArray(config.pytest?.additionalArguments)
+        ? config.pytest.additionalArguments.filter(arg => arg.trim().length > 0)
+        : [];
+
+    const normalizedRoot = workspaceRootPath?.trim() || undefined;
+    const resolvedRootDir = normalizedRoot
+        ? (rawRootDir ? path.resolve(normalizedRoot, rawRootDir) : path.resolve(normalizedRoot))
+        : undefined;
+    const resolvedConfigFile = normalizedRoot && rawConfigFile
+        ? path.resolve(normalizedRoot, rawConfigFile)
+        : undefined;
+
+    return Object.freeze({
+        configuredFramework,
+        frameworkOverride,
+        featureRoots: Object.freeze(normalizedFeatureRoots),
+        effectiveFeatureGlobs: Object.freeze(effectiveFeatureGlobs),
+        rootDir: rawRootDir,
+        resolvedRootDir,
+        configFile: rawConfigFile,
+        resolvedConfigFile,
+        pythonInterpreter: rawInterpreter || undefined,
+        ...(invalidPythonInterpreterReason ? { invalidPythonInterpreterReason } : {}),
+        additionalArguments: Object.freeze(rawArgs),
+        executionOverridesAllowed
+    });
+}
 
 const VALID_PROFILE_NAMES = ['custom', 'strict', 'team', 'minimal', 'legacy'] as const;
 const VALID_LINTER_ENABLED_RULES = [
@@ -113,10 +318,16 @@ export function redactConfigErrorText(text: string): string {
     }
     return text
         .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '<redacted-private-key>')
+        .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1<redacted>:<redacted>@')
         .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 <redacted>')
         .replace(/\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g, '<redacted-key>')
+        .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '<redacted-key>')
         .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b/g, '<redacted-token>')
         .replace(/\bgithub_pat_[A-Za-z0-9_]{12,}\b/g, '<redacted-token>')
+        .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '<redacted-key>')
+        .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, '<redacted-token>')
+        .replace(/\bnpm_[A-Za-z0-9]{16,}\b/g, '<redacted-token>')
+        .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '<redacted-token>')
         .replace(
             /("(?:[^"]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)[^"]*)"\s*:\s*)"[^"]*"/gi,
             '$1"<redacted>"'
@@ -124,7 +335,8 @@ export function redactConfigErrorText(text: string): string {
         .replace(
             /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
             '$1<redacted>'
-        );
+        )
+        .replace(/(?:[A-Za-z]:)?(?:\\Users\\|\/Users\/|\/home\/)[^\\/\s'",;:}\]]+/g, '<home>');
 }
 
 /**
@@ -197,38 +409,59 @@ export function findConfigKeyRange(
     const lines = fileContent.split(/\r?\n/);
     const segments = dottedPath.split('.').filter(s => s.length > 0 && s !== 'root');
 
-    const findQuotedKeyInRange = (keyName: string, startLine: number, endLine: number): { line: number; col: number; endCol: number } | undefined => {
+    const findQuotedKeyInRange = (
+        keyName: string,
+        startLine: number,
+        startCol: number,
+        endLine: number,
+        endCol: number
+    ): { line: number; col: number; endCol: number } | undefined => {
         const token = `"${keyName}"`;
         for (let i = startLine; i <= endLine && i < lines.length; i++) {
-            const idx = lines[i].indexOf(token);
-            if (idx >= 0) {
-                const after = lines[i].slice(idx + token.length);
+            const lineStr = lines[i];
+            const fromCol = i === startLine ? Math.max(0, startCol) : 0;
+            const toCol = i === endLine ? Math.min(lineStr.length, endCol) : lineStr.length;
+            let searchFrom = fromCol;
+            while (searchFrom < toCol) {
+                const idx = lineStr.indexOf(token, searchFrom);
+                if (idx < 0 || idx >= toCol) {
+                    break;
+                }
+                const after = lineStr.slice(idx + token.length);
                 if (/^\s*:/.test(after)) {
                     return { line: i, col: idx, endCol: idx + token.length };
                 }
+                searchFrom = idx + token.length;
             }
         }
         return undefined;
     };
 
-    let searchStart = 0;
-    let searchEnd = Math.max(0, lines.length - 1);
+    let searchStartLine = 0;
+    let searchStartCol = 0;
+    let searchEndLine = Math.max(0, lines.length - 1);
+    let searchEndCol = (lines[searchEndLine] ?? '').length;
 
     // Narrow down through parent object sections (`linter` -> `enabled`, `behave` -> `execution` -> `executable`)
     for (let s = 0; s < segments.length - 1; s++) {
-        const parentHit = findQuotedKeyInRange(segments[s], searchStart, searchEnd);
+        const parentHit = findQuotedKeyInRange(segments[s], searchStartLine, searchStartCol, searchEndLine, searchEndCol);
         if (!parentHit) {
             break;
         }
-        // Estimate enclosing block end via brace depth starting at parentHit.line
+        // Estimate enclosing block end via brace depth starting after parentHit.endCol
         let depth = 0;
         let sawOpenBrace = false;
-        let blockEnd = searchEnd;
-        for (let i = parentHit.line; i <= searchEnd && i < lines.length; i++) {
+        let blockStartLine = parentHit.line;
+        let blockStartCol = parentHit.endCol;
+        let blockEndLine = searchEndLine;
+        let blockEndCol = searchEndCol;
+        for (let i = parentHit.line; i <= searchEndLine && i < lines.length; i++) {
             const lineText = lines[i];
+            const cStart = i === parentHit.line ? parentHit.endCol : 0;
+            const cEnd = i === searchEndLine ? Math.min(lineText.length, searchEndCol) : lineText.length;
             let inString = false;
             let escaped = false;
-            for (let c = 0; c < lineText.length; c++) {
+            for (let c = cStart; c < cEnd; c++) {
                 const ch = lineText[c];
                 if (escaped) {
                     escaped = false;
@@ -246,12 +479,17 @@ export function findConfigKeyRange(
                     continue;
                 }
                 if (ch === '{') {
+                    if (!sawOpenBrace) {
+                        blockStartLine = i;
+                        blockStartCol = c + 1;
+                    }
                     depth++;
                     sawOpenBrace = true;
                 } else if (ch === '}') {
                     depth--;
                     if (sawOpenBrace && depth <= 0) {
-                        blockEnd = i;
+                        blockEndLine = i;
+                        blockEndCol = c;
                         break;
                     }
                 }
@@ -260,17 +498,20 @@ export function findConfigKeyRange(
                 break;
             }
         }
-        searchStart = parentHit.line;
-        searchEnd = blockEnd;
+        searchStartLine = blockStartLine;
+        searchStartCol = blockStartCol;
+        searchEndLine = blockEndLine;
+        searchEndCol = blockEndCol;
     }
 
     const leafKey = segments.length > 0 ? segments[segments.length - 1] : fallbackKey;
     if (leafKey) {
-        const scopedHit = findQuotedKeyInRange(leafKey, searchStart, searchEnd);
+        const scopedHit = findQuotedKeyInRange(leafKey, searchStartLine, searchStartCol, searchEndLine, searchEndCol);
         if (scopedHit) {
             return new vscode.Range(scopedHit.line, scopedHit.col, scopedHit.line, scopedHit.endCol);
         }
-        const globalHit = findQuotedKeyInRange(leafKey, 0, Math.max(0, lines.length - 1));
+        const lastLine = Math.max(0, lines.length - 1);
+        const globalHit = findQuotedKeyInRange(leafKey, 0, 0, lastLine, (lines[lastLine] ?? '').length);
         if (globalHit) {
             return new vscode.Range(globalHit.line, globalHit.col, globalHit.line, globalHit.endCol);
         }
@@ -291,8 +532,11 @@ function buildConfigError(params: {
     const safeKey = redactConfigErrorText(params.key);
     const safePath = redactConfigErrorText(params.path);
     const prefix = params.resource ? `[${params.resource}] ` : '';
-    const baseMessage = params.customMessage
-        ? redactConfigErrorText(params.customMessage)
+    const safeCustom = params.customMessage ? redactConfigErrorText(params.customMessage) : undefined;
+    const baseMessage = safeCustom
+        ? params.receivedType && !/\breceived\b/i.test(safeCustom)
+            ? `${safeCustom.replace(/\.$/, '')} (received ${params.receivedType}).`
+            : safeCustom
         : params.receivedType
             ? `Invalid "${safePath}": expected ${params.expected} (received ${params.receivedType}).`
             : `Invalid "${safePath}": expected ${params.expected}.`;
@@ -389,6 +633,36 @@ export function validateAndMergeConfig(
                 }));
             }
             continue; // Applied before validation
+        }
+
+        if (key === 'framework') {
+            if (!isConfiguredFrameworkId(parsed[key])) {
+                errors.push(buildConfigError({
+                    key: 'framework',
+                    path: 'framework',
+                    expected: "one of: 'auto', 'behave', 'pytest-bdd'",
+                    receivedType: describeConfigValueType(parsed[key]),
+                    resource
+                }));
+            } else {
+                config.framework = parsed[key];
+            }
+            continue;
+        }
+
+        if (key === 'featureRoots') {
+            if (!Array.isArray(parsed[key]) || !parsed[key].every((item: unknown) => isSafeRelativeWorkspacePath(item, false))) {
+                errors.push(buildConfigError({
+                    key: 'featureRoots',
+                    path: 'featureRoots',
+                    expected: 'an array of non-empty workspace-relative directory paths (e.g. ["features", "tests/features"]) without control characters or parent ("..") traversal',
+                    receivedType: describeConfigValueType(parsed[key]),
+                    resource
+                }));
+            } else {
+                config.featureRoots = Array.from(new Set(parsed[key].map((item: string) => normalizeFeatureRootPath(item))));
+            }
+            continue;
         }
 
         if (typeof parsed[key] !== 'object' || parsed[key] === null || Array.isArray(parsed[key])) {
@@ -742,6 +1016,68 @@ export function validateAndMergeConfig(
                     }));
                 }
             }
+        } else if (key === 'pytest') {
+            for (const subKey of Object.keys(section)) {
+                const fullPath = `pytest.${subKey}`;
+                if (subKey === 'rootDir') {
+                    if (!isSafeRelativeWorkspacePath(section[subKey], true)) {
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a workspace-relative directory path (or empty string) without control characters or parent ("..") traversal',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
+                    } else if (allowExecutionOverrides) {
+                        config.pytest.rootDir = section[subKey].trim();
+                    }
+                } else if (subKey === 'configFile') {
+                    if (!isSafeRelativeWorkspacePath(section[subKey], true)) {
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a workspace-relative pytest config file path (e.g. "pyproject.toml" or "pytest.ini", or empty string) without control characters or parent ("..") traversal',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
+                    } else if (allowExecutionOverrides) {
+                        config.pytest.configFile = section[subKey].trim();
+                    }
+                } else if (subKey === 'pythonInterpreter') {
+                    if (!isSafeConfiguredInterpreter(section[subKey])) {
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a Python interpreter path or executable name (or empty string) without control characters or shell metacharacters',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
+                    } else if (allowExecutionOverrides) {
+                        config.pytest.pythonInterpreter = section[subKey].trim();
+                    }
+                } else if (subKey === 'additionalArguments') {
+                    if (!isSafeArgumentsArray(section[subKey])) {
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'an array of strings without control characters',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
+                    } else if (allowExecutionOverrides) {
+                        config.pytest.additionalArguments = [...section[subKey]];
+                    }
+                } else {
+                    const expected = 'one of: rootDir, configFile, pythonInterpreter, additionalArguments';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
+                }
+            }
         }
     }
 
@@ -956,10 +1292,21 @@ export class ConfigurationService {
     private applyLastValidSnapshotOrFallback(
         folderKey: string,
         uri: vscode.Uri | undefined,
-        fallbackVsCodeConfig: Configuration
+        fallbackVsCodeConfig: Configuration,
+        activeProjectConfigUri?: vscode.Uri
     ): { config: Configuration; usingLastValidSnapshot: boolean; lastValidUri?: vscode.Uri } {
         const snapshot = this.lastValidProjectConfigs.get(folderKey);
         if (!snapshot) {
+            return { config: fallbackVsCodeConfig, usingLastValidSnapshot: false };
+        }
+        if (
+            snapshot.uri &&
+            activeProjectConfigUri &&
+            !ResourceIdentity.areEqual(snapshot.uri, activeProjectConfigUri)
+        ) {
+            // The previously active higher-precedence alias was deleted or replaced by a different
+            // config file; do not retain overrides from the superseded/deleted file.
+            this.lastValidProjectConfigs.delete(folderKey);
             return { config: fallbackVsCodeConfig, usingLastValidSnapshot: false };
         }
         const baseWithProfile = this.getVsCodeSettings(uri, snapshot.profile);
@@ -984,6 +1331,25 @@ export class ConfigurationService {
         const config = this.resolveConfiguration(workspaceFolder, uri);
         this.cache.set(folderKey, config);
         return config;
+    }
+
+    /**
+     * Returns the deterministic effective project-scoped `pytest-bdd` configuration
+     * for the workspace folder owning `uri`, enforcing Workspace Trust boundaries.
+     */
+    public getEffectivePytestConfig(uri: vscode.Uri | undefined): EffectivePytestProjectConfig {
+        const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+        const config = this.getConfiguration(uri);
+        const rootPath =
+            workspaceFolder &&
+            (workspaceFolder.uri.scheme === 'file' || workspaceFolder.uri.scheme === 'vscode-remote')
+                ? workspaceFolder.uri.scheme === 'file'
+                    ? workspaceFolder.uri.fsPath
+                    : workspaceFolder.uri.path
+                : undefined;
+        return resolveEffectivePytestProjectConfig(config, rootPath, {
+            executionOverridesAllowed: isWorkspaceTrusted()
+        });
     }
 
     public invalidateCache(uri?: vscode.Uri) {
@@ -1012,16 +1378,22 @@ export class ConfigurationService {
 
         if (!oldConfig || !this.eventBus) return;
 
-        if (JSON.stringify(oldConfig.behave.stepGlobs) !== JSON.stringify(newConfig.behave.stepGlobs) ||
+        const frameworkChanged = oldConfig.framework !== newConfig.framework;
+
+        if (frameworkChanged ||
+            JSON.stringify(oldConfig.behave.stepGlobs) !== JSON.stringify(newConfig.behave.stepGlobs) ||
             JSON.stringify(oldConfig.behave.ignoreGlobs) !== JSON.stringify(newConfig.behave.ignoreGlobs)) {
             this.eventBus.publish({ type: 'stepDiscoveryConfigChanged', folder: workspaceFolder });
         }
 
-        if (JSON.stringify(oldConfig.featureGlobs) !== JSON.stringify(newConfig.featureGlobs)) {
+        if (frameworkChanged ||
+            JSON.stringify(oldConfig.featureGlobs) !== JSON.stringify(newConfig.featureGlobs) ||
+            JSON.stringify(oldConfig.featureRoots) !== JSON.stringify(newConfig.featureRoots)) {
             this.eventBus.publish({ type: 'featureDiscoveryConfigChanged', folder: workspaceFolder });
         }
 
-        if (JSON.stringify(oldConfig.linter) !== JSON.stringify(newConfig.linter) ||
+        if (frameworkChanged ||
+            JSON.stringify(oldConfig.linter) !== JSON.stringify(newConfig.linter) ||
             JSON.stringify(oldConfig.rules) !== JSON.stringify(newConfig.rules)) {
             this.eventBus.publish({ type: 'diagnosticsConfigChanged', folder: workspaceFolder });
         }
@@ -1035,9 +1407,11 @@ export class ConfigurationService {
             this.eventBus.publish({ type: 'formattingConfigChanged', folder: workspaceFolder });
         }
 
-        if (JSON.stringify(oldConfig.behave.execution) !== JSON.stringify(newConfig.behave.execution) ||
+        if (frameworkChanged ||
+            JSON.stringify(oldConfig.behave.execution) !== JSON.stringify(newConfig.behave.execution) ||
             JSON.stringify(oldConfig.behave.additionalArguments) !== JSON.stringify(newConfig.behave.additionalArguments) ||
-            oldConfig.behave.localExecutable !== newConfig.behave.localExecutable) {
+            oldConfig.behave.localExecutable !== newConfig.behave.localExecutable ||
+            JSON.stringify(oldConfig.pytest) !== JSON.stringify(newConfig.pytest)) {
             this.eventBus.publish({ type: 'executionConfigChanged', folder: workspaceFolder });
         }
     }
@@ -1057,7 +1431,11 @@ export class ConfigurationService {
         if (projectConfig) {
             fileContent = projectConfig.content;
             parsedProjectConfig = projectConfig.parsed;
-            if (parsedProjectConfig && typeof parsedProjectConfig.profile === 'string') {
+            if (
+                parsedProjectConfig &&
+                typeof parsedProjectConfig.profile === 'string' &&
+                Object.prototype.hasOwnProperty.call(PROFILES, parsedProjectConfig.profile)
+            ) {
                 projectProfile = parsedProjectConfig.profile;
             }
         }
@@ -1098,7 +1476,7 @@ export class ConfigurationService {
             const code = projectConfig.readErrorCode || (category === 'permission' ? 'EACCES' : 'EIO');
             const detail = redactConfigErrorText(projectConfig.readError || code);
             const isRemote = Boolean(projectConfig.isRemoteError || (projectConfig.uri && projectConfig.uri.scheme !== 'file'));
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig, projectConfig.uri);
             const fallbackSuffix = resolved.usingLastValidSnapshot
                 ? 'keeping the last valid project configuration active.'
                 : 'falling back to VS Code settings and defaults.';
@@ -1141,7 +1519,7 @@ export class ConfigurationService {
 
         if (isInvalidJson) {
             this.lastNotifiedAccessError.delete(folderKey);
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig, projectConfig.uri);
             const safeParseError = projectConfig.parseError ? redactConfigErrorText(projectConfig.parseError) : undefined;
             const baseDetail = safeParseError
                 ? `[${resourceLabel}] Invalid JSON syntax: ${safeParseError}`
@@ -1179,10 +1557,10 @@ export class ConfigurationService {
 
         if (parsedProjectConfig === null && trimmedContent === '') {
             this.lastNotifiedAccessError.delete(folderKey);
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig, projectConfig.uri);
             if (resolved.usingLastValidSnapshot) {
                 // Empty/0-byte file after a previously valid snapshot indicates a partial/truncated save
-                const detail = `Project configuration "${activeLabel}" is temporarily empty (partial save); keeping last valid project configuration active until valid JSON is saved.`;
+                const detail = `[${resourceLabel}] Project configuration "${activeLabel}" is temporarily empty (partial save); keeping last valid project configuration active until valid JSON is saved.`;
                 if (projectConfig.uri) {
                     const diag = new vscode.Diagnostic(
                         new vscode.Range(0, 0, 0, 100),
@@ -1201,6 +1579,7 @@ export class ConfigurationService {
                     category: 'invalid_json',
                     uri: projectConfig.uri,
                     fileName: activeLabel,
+                    resource: resourceLabel,
                     message: detail,
                     usingLastValidSnapshot: true,
                     ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
@@ -1231,7 +1610,7 @@ export class ConfigurationService {
         this.lastNotifiedAccessError.delete(folderKey);
 
         if (errors.length > 0) {
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, config);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, config, projectConfig.uri);
             if (projectConfig.uri) {
                 const diagnostics = errors.map(err => {
                     const range = findConfigKeyRange(fileContent, err.path, err.key);
@@ -1300,15 +1679,28 @@ export class ConfigurationService {
         const baseConfig = PROFILES[profileName] || PROFILES['custom'];
         const config: Configuration = JSON.parse(JSON.stringify(baseConfig));
 
-        const getOverride = <T>(key: string): T | undefined => {
+        const trusted = isWorkspaceTrusted();
+        const getOverride = <T>(key: string, restrictedInUntrusted = false): T | undefined => {
             const inspect = workspaceConfig.inspect<T>(key);
             if (inspect) {
-                if (inspect.workspaceFolderValue !== undefined) return inspect.workspaceFolderValue;
-                if (inspect.workspaceValue !== undefined) return inspect.workspaceValue;
+                if (!restrictedInUntrusted || trusted) {
+                    if (inspect.workspaceFolderValue !== undefined) return inspect.workspaceFolderValue;
+                    if (inspect.workspaceValue !== undefined) return inspect.workspaceValue;
+                }
                 if (inspect.globalValue !== undefined) return inspect.globalValue;
             }
             return undefined;
         };
+
+        const framework = getOverride<string>('framework');
+        if (isConfiguredFrameworkId(framework)) {
+            config.framework = framework;
+        }
+
+        const featureRoots = getOverride<string[]>('featureRoots');
+        if (Array.isArray(featureRoots) && featureRoots.every(item => isSafeRelativeWorkspacePath(item, false))) {
+            config.featureRoots = Array.from(new Set(featureRoots.map(normalizeFeatureRootPath)));
+        }
 
         const indentationSteps = getOverride<number>('indentation.steps');
         if (indentationSteps !== undefined && typeof indentationSteps === 'number') {
@@ -1415,12 +1807,12 @@ export class ConfigurationService {
             config.behave.ignoreGlobs = ignoreGlobs;
         }
 
-        const additionalArguments = getOverride<string[]>('behave.additionalArguments');
+        const additionalArguments = getOverride<string[]>('behave.additionalArguments', true);
         if (additionalArguments !== undefined && Array.isArray(additionalArguments) && additionalArguments.every(i => typeof i === 'string')) {
             config.behave.additionalArguments = additionalArguments;
         }
 
-        const execution = getOverride<{ executable: string; arguments: string[] }>('behave.execution');
+        const execution = getOverride<{ executable: string; arguments: string[] }>('behave.execution', true);
         if (execution !== undefined && typeof execution === 'object' && execution !== null) {
             if (typeof execution.executable === 'string') {
                 config.behave.execution.executable = execution.executable;
@@ -1430,9 +1822,29 @@ export class ConfigurationService {
             }
         }
 
-        const localExecutable = getOverride<string>('behave.localExecutable');
+        const localExecutable = getOverride<string>('behave.localExecutable', true);
         if (localExecutable !== undefined && typeof localExecutable === 'string') {
             config.behave.localExecutable = localExecutable;
+        }
+
+        const pytestRootDir = getOverride<string>('pytest.rootDir', true);
+        if (pytestRootDir !== undefined && isSafeRelativeWorkspacePath(pytestRootDir, true)) {
+            config.pytest.rootDir = pytestRootDir.trim();
+        }
+
+        const pytestConfigFile = getOverride<string>('pytest.configFile', true);
+        if (pytestConfigFile !== undefined && isSafeRelativeWorkspacePath(pytestConfigFile, true)) {
+            config.pytest.configFile = pytestConfigFile.trim();
+        }
+
+        const pytestPythonInterpreter = getOverride<string>('pytest.pythonInterpreter', true);
+        if (pytestPythonInterpreter !== undefined && typeof pytestPythonInterpreter === 'string') {
+            config.pytest.pythonInterpreter = pytestPythonInterpreter.trim();
+        }
+
+        const pytestAdditionalArguments = getOverride<string[]>('pytest.additionalArguments', true);
+        if (pytestAdditionalArguments !== undefined && isSafeArgumentsArray(pytestAdditionalArguments)) {
+            config.pytest.additionalArguments = [...pytestAdditionalArguments];
         }
 
         return config;

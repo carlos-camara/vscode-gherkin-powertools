@@ -7,6 +7,7 @@ import {
     ExecutionStatusCategory,
     FeatureBreakdownEntry,
     PerformanceSummary,
+    PytestOutcomeSummary,
     ScenarioExecution,
     SourceLocationRef,
     StepExecution,
@@ -21,6 +22,11 @@ import {
     normalizeComparisonResource,
     normalizeStatus
 } from '../core';
+import {
+    extractSensitiveExampleValues,
+    redactCommandLogText,
+    redactSensitiveExampleValuesInText
+} from '../../utils/secretRedaction';
 
 /**
  * Maps any raw or normalized status into the canonical execution status taxonomy
@@ -99,14 +105,17 @@ export function getExecutableLeafScenarios(run: Pick<ExecutionRun, 'scenarios'> 
         if (sc.id && seenIds.has(sc.id)) {
             continue;
         }
-        if (sc.testItemId && seenTestItemIds.has(sc.testItemId)) {
+        const testItemDedupKey = sc.testItemId
+            ? (sc.runtimeNodeId ? `${sc.testItemId}::node:${sc.runtimeNodeId}` : sc.testItemId)
+            : undefined;
+        if (testItemDedupKey && seenTestItemIds.has(testItemDedupKey)) {
             continue;
         }
         if (sc.id) {
             seenIds.add(sc.id);
         }
-        if (sc.testItemId) {
-            seenTestItemIds.add(sc.testItemId);
+        if (testItemDedupKey) {
+            seenTestItemIds.add(testItemDedupKey);
         }
         leaves.push(sc);
     }
@@ -215,6 +224,59 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
 }
 
 /**
+ * Summarizes framework-normalized pytest outcomes (`xfail`, `xpass`, `strict_xpass`)
+ * and failure origins (`setup`, `teardown`, `collection`, `scenario_body`, `step`)
+ * strictly over deduplicated executable leaf scenarios so report breakdowns reconcile
+ * cleanly with `computeExecutionCounts(run)` without double counting.
+ */
+export function computePytestOutcomeSummary(run: ExecutionRun): PytestOutcomeSummary {
+    let xfail = 0;
+    let xpass = 0;
+    let strictXpass = 0;
+    let setupFailures = 0;
+    let teardownFailures = 0;
+    let collectionFailures = 0;
+    let scenarioBodyFailures = 0;
+    let stepFailures = 0;
+
+    for (const sc of getExecutableLeafScenarios(run)) {
+        if (sc.outcomeAnnotation === 'xfail') {
+            xfail++;
+        } else if (sc.outcomeAnnotation === 'xpass') {
+            xpass++;
+        } else if (sc.outcomeAnnotation === 'strict_xpass') {
+            strictXpass++;
+        }
+
+        if (isFailureStatus(sc.status)) {
+            const origin = sc.failureOrigin ?? sc.error?.failureOrigin;
+            if (origin === 'setup') {
+                setupFailures++;
+            } else if (origin === 'teardown') {
+                teardownFailures++;
+            } else if (origin === 'collection') {
+                collectionFailures++;
+            } else if (origin === 'scenario_body') {
+                scenarioBodyFailures++;
+            } else if (origin === 'step') {
+                stepFailures++;
+            }
+        }
+    }
+
+    return Object.freeze({
+        xfail,
+        xpass,
+        strictXpass,
+        setupFailures,
+        teardownFailures,
+        collectionFailures,
+        scenarioBodyFailures,
+        stepFailures
+    });
+}
+
+/**
  * Validates that a duration value is a finite, non-negative number.
  * Returns `undefined` for `undefined`, `null`, `NaN`, `Infinity`, or negative values
  * so invalid or skewed timings never silently collapse to `0`.
@@ -319,17 +381,29 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
     let timingIncomplete = false;
 
     for (const scenario of leaves) {
-        const validScDur = sanitizeDurationMs(scenario.durationMs);
+        const scSensitive = extractSensitiveExampleValues(scenario.exampleColumns, scenario.exampleValues);
+        const safeScenarioName = redactSensitiveExampleValuesInText(
+            redactCommandLogText(scenario.scenarioName),
+            scSensitive
+        );
+        const safeFeatureName = redactSensitiveExampleValuesInText(
+            redactCommandLogText(scenario.featureName),
+            scSensitive
+        );
+        const safeExampleLabel = scenario.exampleLabel
+            ? redactSensitiveExampleValuesInText(redactCommandLogText(scenario.exampleLabel), scSensitive)
+            : scenario.exampleLabel;
+        const validScDur = scenario.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(scenario.durationMs);
         if (validScDur !== undefined) {
             totalScenarioDurationMs += validScDur;
             scenarioProvenances.push(scenario.timingSource ?? 'observed');
             measuredScenarioList.push({
                 scenarioId: scenario.id,
-                scenarioName: scenario.scenarioName,
-                featureName: scenario.featureName,
+                scenarioName: safeScenarioName,
+                featureName: safeFeatureName,
                 featureUri: scenario.featureUri,
                 line: scenario.line,
-                exampleLabel: scenario.exampleLabel,
+                exampleLabel: safeExampleLabel,
                 status: scenario.status,
                 durationMs: validScDur
             });
@@ -376,15 +450,16 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
                 seenStepIds.add(step.id);
             }
             totalSteps++;
-            const validStDur = sanitizeDurationMs(step.durationMs);
+            const validStDur = step.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(step.durationMs);
             if (validStDur !== undefined) {
                 stepProvenances.push(step.timingSource ?? 'framework');
+                const rawStepText = step.keyword ? `${step.keyword.trim()} ${step.text ?? ''}`.trim() : (step.text ?? '');
                 measuredStepList.push({
                     scenarioId: scenario.id,
-                    scenarioName: scenario.scenarioName,
-                    featureName: scenario.featureName,
+                    scenarioName: safeScenarioName,
+                    featureName: safeFeatureName,
                     stepId: step.id,
-                    stepText: step.keyword ? `${step.keyword.trim()} ${step.text ?? ''}`.trim() : (step.text ?? ''),
+                    stepText: redactSensitiveExampleValuesInText(redactCommandLogText(rawStepText), scSensitive),
                     status: step.status,
                     durationMs: validStDur,
                     location: step.location ? { ...step.location } : undefined,
@@ -506,7 +581,7 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
         if (!entry) {
             entry = {
                 featureId: sc.featureId || key,
-                featureName: sc.featureName || 'Feature',
+                featureName: redactCommandLogText(sc.featureName || 'Feature'),
                 featureUri: sc.featureUri,
                 total: 0,
                 executed: 0,
@@ -564,7 +639,7 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
                 break;
         }
 
-        const validDur = sanitizeDurationMs(sc.durationMs);
+        const validDur = sc.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(sc.durationMs);
         if (validDur !== undefined) {
             entry.measuredDurationSum += validDur;
             entry.hasDuration = true;
@@ -725,6 +800,7 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
     const runWallClockMs = sanitizeDurationMs(run.durationMs);
 
     for (const sc of getExecutableLeafScenarios(run)) {
+        const scSensitive = extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues);
         const scHasInterval =
             typeof sc.startTime === 'number' &&
             typeof sc.endTime === 'number' &&
@@ -735,7 +811,7 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
         const rawSteps = Array.isArray(sc.steps) ? sc.steps : [];
         const seenStepIds = new Set<string>();
         for (const st of rawSteps) {
-            if (!st) {
+            if (!st || st.isHook) {
                 continue;
             }
             if (st.id && seenStepIds.has(st.id)) {
@@ -744,7 +820,7 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
             if (st.id) {
                 seenStepIds.add(st.id);
             }
-            const validDur = sanitizeDurationMs(st.durationMs);
+            const validDur = st.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(st.durationMs);
             const didExecute =
                 validDur !== undefined ||
                 (Boolean(run.capabilities?.stepDurations) && (
@@ -756,7 +832,11 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
                 continue;
             }
 
-            const identity = resolveStepImplementationIdentity(st);
+            const safeStText =
+                typeof st.text === 'string'
+                    ? redactSensitiveExampleValuesInText(redactCommandLogText(st.text), scSensitive)
+                    : st.text;
+            const identity = resolveStepImplementationIdentity({ ...st, text: safeStText });
             if (!identity.stepText) {
                 continue;
             }
@@ -925,7 +1005,7 @@ export function computeTagBreakdown(run: ExecutionRun): TagBreakdownEntry[] {
                 .filter(Boolean)
         );
         const category = classifyExecutionStatus(sc.status);
-        const validDur = sanitizeDurationMs(sc.durationMs);
+        const validDur = sc.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(sc.durationMs);
         for (const tag of uniqueTags) {
             let entry = map.get(tag);
             if (!entry) {

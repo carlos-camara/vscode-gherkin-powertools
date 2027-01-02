@@ -27,6 +27,11 @@ import {
     tryReserveExecution
 } from '../../execution';
 import { MetricsHistory } from '../../history';
+import {
+    disposeProjectHealthDashboard,
+    showProjectHealthDashboard
+} from '../../statistics';
+import { WorkspaceGraphGeneration, FeatureNode, ScenarioNode, StepNode } from '../../graph';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { createDefaultCapabilities } from '../../executionInspector/models';
 import { ExecutionAdapter, ExecutionAdapterRegistry } from '../../executionInspector/adapter';
@@ -507,6 +512,357 @@ suite('Multi-Root Workspace Isolation Test Suite', () => {
             (vscode.workspace as any).getWorkspaceFolder = origGetFolder;
             testController.dispose();
             store.dispose();
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
+
+    test('FeatureCache tag staleness, SymbolCache custom-type scope transitions, and WorkspaceGraph duplicate implementations stay strictly isolated per root', async () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-multiroot-leak-'));
+        const dirA = path.join(tmpRoot, 'root-a');
+        const dirB = path.join(tmpRoot, 'root-b');
+        fs.mkdirSync(path.join(dirA, 'features', 'steps'), { recursive: true });
+        fs.mkdirSync(path.join(dirB, 'features', 'steps'), { recursive: true });
+
+        const featA = vscode.Uri.file(path.join(dirA, 'features', 'a.feature'));
+        const featB = vscode.Uri.file(path.join(dirB, 'features', 'b.feature'));
+        const stepA = vscode.Uri.file(path.join(dirA, 'features', 'steps', 'steps.py'));
+        const stepB = vscode.Uri.file(path.join(dirB, 'features', 'steps', 'steps.py'));
+
+        fs.writeFileSync(featA.fsPath, '@smoke\nFeature: A\n  Scenario: S1\n    Given common step\n', 'utf8');
+        fs.writeFileSync(featB.fsPath, '@smoke\nFeature: B\n  Scenario: S2\n    Given common step\n', 'utf8');
+        fs.writeFileSync(
+            stepA.fsPath,
+            'from behave import given, register_type\ndef parse_id(t): return t\nparse_id.pattern = r"A-\\d+"\nregister_type(ItemId=parse_id)\n@given("common step")\ndef step_a(context): pass\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            stepB.fsPath,
+            '@given("common step")\ndef step_b(context): pass\n',
+            'utf8'
+        );
+
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirA), name: 'root-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirB), name: 'root-b', index: 1 };
+        const origFolders = vscode.workspace.workspaceFolders;
+        const origGetFolder = vscode.workspace.getWorkspaceFolder;
+
+        try {
+            // 1. Start single-root, index stepA custom type, then transition to multi-root and call refreshWorkspaceScopes()
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: [folderA], configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+                ResourceIdentity.isUriUnderRoot(u, folderA.uri) ? folderA : undefined;
+
+            const symbolCache = new SymbolCache();
+            symbolCache.state = 'ready';
+            await symbolCache.updateFile(stepA);
+            assert.ok(symbolCache.getCustomTypes(featA).has('ItemId'));
+
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: [folderA, folderB], configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+                ResourceIdentity.isUriUnderRoot(u, folderA.uri)
+                    ? folderA
+                    : ResourceIdentity.isUriUnderRoot(u, folderB.uri)
+                      ? folderB
+                      : undefined;
+
+            symbolCache.refreshWorkspaceScopes();
+            await symbolCache.updateFile(stepB);
+            assert.strictEqual(symbolCache.getCustomTypes(featA).has('ItemId'), true, 'Root A must keep its custom type');
+            assert.strictEqual(symbolCache.getCustomTypes(featB).has('ItemId'), false, 'Root B must not inherit Root A custom type after multi-root transition');
+
+            // 2. FeatureCache.hasStaleOrPartialFilesForTag(tag, scopeUri) isolates stale files by root
+            const featureCache = new FeatureCache();
+            (featureCache as any).state = 'ready';
+            (featureCache as any).initPromise = Promise.resolve();
+            (featureCache as any).fileTagCounts.set(ResourceIdentity.getCanonicalUriString(featA), {
+                status: 'fresh',
+                counts: new Map([['@smoke', 1]])
+            });
+            (featureCache as any).fileTagCounts.set(ResourceIdentity.getCanonicalUriString(featB), {
+                status: 'stale',
+                counts: new Map([['@smoke', 1]])
+            });
+            assert.strictEqual(
+                await featureCache.hasStaleOrPartialFilesForTag('@smoke', featA),
+                false,
+                'Stale @smoke file in Root B must not warn Root A'
+            );
+            assert.strictEqual(
+                await featureCache.hasStaleOrPartialFilesForTag('@smoke', featB),
+                true,
+                'Stale @smoke file in Root B must still warn Root B'
+            );
+
+            // 3. WorkspaceGraphGeneration.getDuplicateImplementations isolates identical step patterns across distinct roots
+            const graph = new WorkspaceGraph(symbolCache);
+            await (graph as any).indexPythonFile(stepA);
+            await (graph as any).indexPythonFile(stepB);
+            assert.deepStrictEqual(
+                graph.currentGeneration.getDuplicateImplementations(),
+                [],
+                'Identical step patterns in different workspace roots must not be flagged as duplicate implementations'
+            );
+        } finally {
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: origFolders, configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = origGetFolder;
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
+
+    test('Health Dashboard scopes rules, suppressions, and history to owning roots regardless of [A,B] vs [B,A] order, handles remote roots, mid-refresh root removal, and single-root mode', async () => {
+        const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'das-multiroot-')));
+        const dirA = path.join(tmpRoot, 'project-a');
+        const dirB = path.join(tmpRoot, 'project-b');
+        fs.mkdirSync(path.join(dirA, 'features'), { recursive: true });
+        fs.mkdirSync(path.join(dirB, 'features'), { recursive: true });
+
+        const featA = vscode.Uri.file(path.join(dirA, 'features', 'login.feature'));
+        const featB = vscode.Uri.file(path.join(dirB, 'features', 'login.feature'));
+        fs.writeFileSync(featA.fsPath, 'Feature: Auth A\n  Scenario: Login A\n    Given missing step a\n', 'utf8');
+        fs.writeFileSync(featB.fsPath, 'Feature: Auth B\n  Scenario: Login B\n    Given missing step b\n', 'utf8');
+
+        // Suppression ONLY in Root B for relative path features/login.feature (undefined-steps)
+        const suppPathB = path.join(dirB, '.gherkin-pt-suppressions.json');
+        fs.writeFileSync(
+            suppPathB,
+            JSON.stringify([{ ruleId: 'undefined-steps', uri: 'features/login.feature', reason: 'Suppressed in B only' }], null, 2),
+            'utf8'
+        );
+
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirA), name: 'project-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirB), name: 'project-b', index: 1 };
+
+        // Build a shared graph where BOTH A and B have 1 undefined step AND 1 long scenario (12 steps > threshold 10)
+        const buildMultiRootGraphGen = (roots: vscode.Uri[]): WorkspaceGraphGeneration => {
+            const nodes = new Map<string, any>();
+            const uriToNodes = new Map<string, Set<string>>();
+            const unresolved = new Set<string>();
+            const addNode = (n: any) => {
+                nodes.set(n.id, n);
+                if (!uriToNodes.has(n.uri)) uriToNodes.set(n.uri, new Set());
+                uriToNodes.get(n.uri)!.add(n.id);
+            };
+            for (const rootUri of roots) {
+                const featUri = vscode.Uri.joinPath(rootUri, 'features', 'login.feature').toString();
+                const featId = `${featUri}:1`;
+                const scId = `${featUri}:2`;
+                const stepIds: string[] = [];
+                for (let k = 1; k <= 12; k++) {
+                    const stepId = `${featUri}:${2 + k}`;
+                    const isUndef = k === 1;
+                    const step: StepNode = {
+                        id: stepId,
+                        type: 'Step',
+                        uri: featUri,
+                        line: 2 + k,
+                        keyword: k === 1 ? 'Given' : 'And',
+                        text: isUndef ? 'missing login step' : `defined step ${k}`,
+                        parent: scId,
+                        definitionId: isUndef ? undefined : `${rootUri.toString()}/steps.py:${k}`,
+                        resolutionStatus: isUndef ? 'undefined' : 'resolved'
+                    };
+                    addNode(step);
+                    stepIds.push(stepId);
+                    if (isUndef) unresolved.add(stepId);
+                }
+                const sc: ScenarioNode = {
+                    id: scId,
+                    type: 'Scenario',
+                    uri: featUri,
+                    line: 2,
+                    name: 'Login flow',
+                    tags: [],
+                    parent: featId,
+                    steps: stepIds,
+                    examples: []
+                };
+                const feat: FeatureNode = {
+                    id: featId,
+                    type: 'Feature',
+                    uri: featUri,
+                    line: 1,
+                    name: 'Login',
+                    tags: [],
+                    children: [scId]
+                };
+                addNode(sc);
+                addNode(feat);
+            }
+            return new WorkspaceGraphGeneration(1, nodes, uriToNodes, unresolved, new Map());
+        };
+
+        // Per-root configService: Root A disables `oversized-scenario`, Root B keeps `oversized-scenario` enabled as error (maxSteps: 10)
+        const fakeConfigService = {
+            getConfiguration: (uri?: vscode.Uri) => {
+                const isRootA = uri !== undefined && ResourceIdentity.isUriUnderRoot(uri, folderA.uri);
+                return {
+                    rules: {
+                        'oversized-scenario': isRootA ? 'off' : { severity: 'error', maxSteps: 10 },
+                        'undefined-steps': 'error'
+                    }
+                };
+            }
+        } as unknown as ConfigurationService;
+
+        const origFolders = vscode.workspace.workspaceFolders;
+        const origGetFolder = vscode.workspace.getWorkspaceFolder;
+        const origCreateWebviewPanel = vscode.window.createWebviewPanel;
+        const origWithProgress = vscode.window.withProgress;
+
+        const runDashboardForFolders = async (
+            folders: vscode.WorkspaceFolder[],
+            graphRoots: vscode.Uri[],
+            onBeforeInit?: () => void
+        ) => {
+            disposeProjectHealthDashboard();
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: folders, configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+                (vscode.workspace.workspaceFolders || []).find(f => ResourceIdentity.isUriUnderRoot(u, f.uri));
+
+            let latestHtml = '';
+            const stateStore: Record<string, unknown> = {};
+            const mockPanel = {
+                webview: {
+                    cspSource: 'https://*.vscode-cdn.net',
+                    asWebviewUri: (u: vscode.Uri) => u,
+                    get html() { return latestHtml; },
+                    set html(v: string) { latestHtml = v; },
+                    onDidReceiveMessage: () => ({ dispose: () => {} })
+                },
+                reveal: () => {},
+                onDidDispose: () => ({ dispose: () => {} }),
+                dispose: () => {}
+            } as unknown as vscode.WebviewPanel;
+
+            const mockContext = {
+                extensionUri: vscode.Uri.file(path.resolve(__dirname, '../../..')),
+                extension: { packageJSON: { version: '1.9.0' } },
+                workspaceState: {
+                    get: <T>(key: string, fallback?: T) => (stateStore[key] !== undefined ? (stateStore[key] as T) : fallback),
+                    update: async (key: string, val: unknown) => {
+                        if (val === undefined) delete stateStore[key];
+                        else stateStore[key] = val;
+                    }
+                }
+            } as unknown as vscode.ExtensionContext;
+
+            vscode.window.createWebviewPanel = () => mockPanel;
+            vscode.window.withProgress = async (_opts: any, task: any) =>
+                task({ report: () => {} } as any, { isCancellationRequested: false } as any);
+
+            const fakeGraph = {
+                initialize: async () => {
+                    if (onBeforeInit) onBeforeInit();
+                },
+                currentGeneration: buildMultiRootGraphGen(graphRoots)
+            } as unknown as WorkspaceGraph;
+
+            const symbolCache = new SymbolCache();
+            symbolCache.state = 'ready';
+            (symbolCache as any).initPromise = Promise.resolve();
+            await showProjectHealthDashboard(mockContext, fakeGraph, symbolCache, fakeConfigService);
+
+            const historyKeys = Object.keys(stateStore).filter(k => k.startsWith('gherkinPowerTools.historicalSnapshots'));
+            return { html: latestHtml, historyKeys, stateStore };
+        };
+
+        try {
+            // 1. Order [A, B] vs [B, A] must yield identical findings per URI, suppressions, and aggregate history key
+            const resAB = await runDashboardForFolders([folderA, folderB], [folderA.uri, folderB.uri]);
+            const resBA = await runDashboardForFolders([folderB, folderA], [folderA.uri, folderB.uri]);
+
+            const canonA = ResourceIdentity.getCanonicalUriString(folderA.uri);
+            const canonB = ResourceIdentity.getCanonicalUriString(folderB.uri);
+            const singleKeyA = `gherkinPowerTools.historicalSnapshots:${canonA}`;
+            const singleKeyB = `gherkinPowerTools.historicalSnapshots:${canonB}`;
+
+            // Both orders must write the EXACT SAME aggregate history key, and NEVER pollute A's or B's per-root history key
+            assert.strictEqual(resAB.historyKeys.length, 1, `Expected 1 history key in [A,B], got ${JSON.stringify(resAB.historyKeys)}`);
+            assert.strictEqual(resBA.historyKeys.length, 1, `Expected 1 history key in [B,A], got ${JSON.stringify(resBA.historyKeys)}`);
+            assert.strictEqual(
+                resAB.historyKeys[0],
+                resBA.historyKeys[0],
+                `Reversing [A,B] to [B,A] must write the same aggregate history key (${resAB.historyKeys[0]} vs ${resBA.historyKeys[0]})`
+            );
+            assert.notStrictEqual(resAB.historyKeys[0], singleKeyA, 'Multi-root aggregate snapshot must not overwrite Root A branch history');
+            assert.notStrictEqual(resAB.historyKeys[0], singleKeyB, 'Multi-root aggregate snapshot must not overwrite Root B branch history');
+
+            // Both orders must report 1 Suppressed linking to Root B's .gherkin-pt-suppressions.json (not Root A!)
+            const expectedSuppUriB = vscode.Uri.joinPath(folderB.uri, '.gherkin-pt-suppressions.json').toString();
+            for (const [label, res] of [['[A,B]', resAB], ['[B,A]', resBA]] as const) {
+                assert.ok(res.html.includes('1 Suppressed'), `${label}: expected 1 Suppressed badge`);
+                assert.ok(
+                    res.html.includes(expectedSuppUriB),
+                    `${label}: suppression badge must link to Root B's suppressions file (${expectedSuppUriB})`
+                );
+                // Extract recIndex payload to verify exact per-URI findings without ambiguity
+                const recIndexMatch = res.html.match(/const recIndex = (\{[\s\S]*?\});/);
+                assert.ok(recIndexMatch, `${label}: expected recIndex payload`);
+                const recIndex = JSON.parse(recIndexMatch![1]) as {
+                    u: string[];
+                    r: Array<{ id: string; tc: number; g?: Array<[number, number, unknown[]]> }>;
+                };
+                const undefRec = recIndex.r.find(r => r.id === 'undefined-steps');
+                const longRec = recIndex.r.find(r => r.id === 'oversized-scenario');
+                assert.ok(undefRec, `${label}: Root A's undefined step must remain active (not suppressed by B)`);
+                assert.strictEqual(undefRec!.tc, 1, `${label}: only Root A's undefined step should be active (Root B is suppressed)`);
+                const undefUris = (undefRec!.g || []).map(g => recIndex.u[g[0]]);
+                assert.ok(undefUris.some(u => ResourceIdentity.areEqual(u, featA)), `${label}: undefined-steps must belong to Root A`);
+                assert.strictEqual(undefUris.some(u => ResourceIdentity.areEqual(u, featB)), false, `${label}: Root B's suppressed undefined step must be excluded`);
+
+                assert.ok(longRec, `${label}: Root B's oversized-scenario must remain active (not disabled by A)`);
+                assert.strictEqual(longRec!.tc, 1, `${label}: only Root B's oversized-scenario should be active (disabled in A)`);
+                const longUris = (longRec!.g || []).map(g => recIndex.u[g[0]]);
+                assert.ok(longUris.some(u => ResourceIdentity.areEqual(u, featB)), `${label}: oversized-scenario must belong to Root B`);
+                assert.strictEqual(longUris.some(u => ResourceIdentity.areEqual(u, featA)), false, `${label}: Root A disabled oversized-scenario`);
+            }
+
+            // 2. Single-folder workspace [A]: uses Root A's own per-root history key cleanly
+            const resSingleA = await runDashboardForFolders([folderA], [folderA.uri]);
+            assert.deepStrictEqual(resSingleA.historyKeys, [singleKeyA], 'Single-root workspace must keep its per-root history key');
+            assert.strictEqual(resSingleA.html.includes('Suppressed'), false, 'Root A has zero suppressions');
+
+            // 3. Remote root (vscode-remote://): loads safely without local fs errors and records its own scoped history key
+            const remoteRootUri = vscode.Uri.parse('vscode-remote://ssh-remote+devbox/srv/remote-bdd');
+            const remoteFolder: vscode.WorkspaceFolder = { uri: remoteRootUri, name: 'remote-bdd', index: 0 };
+            const resRemote = await runDashboardForFolders([remoteFolder], [remoteRootUri]);
+            const expectedRemoteKey = `gherkinPowerTools.historicalSnapshots:${ResourceIdentity.getCanonicalUriString(remoteRootUri)}`;
+            assert.deepStrictEqual(
+                resRemote.historyKeys,
+                [expectedRemoteKey],
+                `Remote root must keep its own canonical history key (html=${resRemote.html.slice(-700)})`
+            );
+            assert.ok(resRemote.html.includes('Health Balance'), 'Remote root Dashboard must render cleanly');
+
+            // 4. Mid-refresh removal of Root B while [A, B] refresh is in progress: excludes Root B findings and writes only Root A history
+            const resRemovedB = await runDashboardForFolders(
+                [folderA, folderB],
+                [folderA.uri, folderB.uri],
+                () => {
+                    Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: [folderA], configurable: true });
+                }
+            );
+            assert.deepStrictEqual(
+                resRemovedB.historyKeys,
+                [singleKeyA],
+                'Removing Root B mid-refresh must write history only for surviving Root A (not stale [A,B] aggregate)'
+            );
+            assert.strictEqual(resRemovedB.html.includes(expectedSuppUriB), false, 'Removed Root B suppressions must not appear');
+            const removedRecMatch = resRemovedB.html.match(/const recIndex = (\{[\s\S]*?\});/);
+            assert.ok(removedRecMatch);
+            const removedRecIndex = JSON.parse(removedRecMatch![1]) as { u: string[]; r: Array<{ id: string; g?: Array<[number, number, unknown[]]> }> };
+            const allRenderedUris = removedRecIndex.r.flatMap(r => (r.g || []).map(g => removedRecIndex.u[g[0]]));
+            assert.strictEqual(
+                allRenderedUris.some(u => ResourceIdentity.isUriUnderRoot(u, folderB.uri)),
+                false,
+                'Removed Root B findings must not be rendered after mid-refresh removal'
+            );
+        } finally {
+            disposeProjectHealthDashboard();
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: origFolders, configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = origGetFolder;
+            vscode.window.createWebviewPanel = origCreateWebviewPanel;
+            vscode.window.withProgress = origWithProgress;
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }
     });

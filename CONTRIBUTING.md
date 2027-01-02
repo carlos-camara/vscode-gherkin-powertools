@@ -23,7 +23,12 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`renameProvider.ts`** & **`references.ts`**: Workspace-wide step rename (`F2`) with Refactor Preview and bidirectional Find All References (`Shift+F12`).
 - **`impactCodeLens.ts`** & **`antiPatternEngine.ts`**: Real-time Blast Radius CodeLenses on Python step definitions and heuristic BDD anti-pattern analysis.
 - **`environmentIndex.ts`** & **`behaveConfig.ts`**: Indexes Behave `environment.py` hooks/fixtures and auto-discovers `behave.ini` / `pyproject.toml` step paths.
-- **`testController.ts`** & **`execution.ts`**: Native VS Code Test Explorer controller, live step tracking (Run & Debug), duration badges, and secure process execution.
+- **`testController.ts`**, **`execution.ts`**, **`pythonRuntime.ts`**, **`projectConfigResolution.ts`**: Native VS Code Test Explorer controller, shared 4-tier Python runtime resolution and managed `shell: false` process orchestration, live step tracking (Run & Debug), duration badges, and unified project config resolution.
+- **`src/frameworks/`**: Multi-framework contracts, registry, per-project ownership, normalized identities
+  (`contracts.ts`, `registry.ts`, `ownership.ts`, `identities.ts`), zero-execution `pytest-bdd` static
+  pipeline (`pytestBdd*.ts`), trusted collection (`pytestBddCollection.ts`), exact selection
+  (`pytestBddSelection.ts`), serial-mode guard (`pytestExecutionModeGuard.ts`), and Test Explorer metadata
+  (`testExplorerMetadata.ts`).
 - **`statistics.ts`**: Generates the interactive HTML Webview dashboard by parsing workspace files to count BDD metrics.
 - **`codeAction.ts`**: Generates quick fixes (💡) for undefined steps or syntax typos.
 - **`completion.ts`**: Smart IntelliSense autocompletion parsing regex into Snippets.
@@ -37,8 +42,12 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`ast.ts`**, **`graph.ts`**, **`bootstrap.ts`**: Centralized memoized AST repository, transactional `WorkspaceGraph`, and cancellable `DeferredBootstrap` lifecycle.
 - **`configuration.ts`**, **`defaults.ts`**, **`rules.ts`**, **`suppressions.ts`**: Unified configuration resolution, rule metadata registry, and `.gherkin-pt-suppressions.json` ledger.
 - **`refactoring.ts`**, **`impactAnalysis.ts`**, **`commandCenter.ts`**, **`onboarding.ts`**, **`contextualDiscovery.ts`**, **`history.ts`**, **`fileLifecycle.ts`**, **`indexingFeedback.ts`**: Refactoring, impact analysis, Command Center, deferred onboarding, contextual discovery, branch-isolated history, root-removal cleanup, and startup indexing feedback.
-- **`src/executionInspector/`**: Framework-independent `ExecutionAdapter` and `ExecutionAdapterRegistry` (`adapter.ts`, `defaultAdapters.ts`, `behaveAdapter.ts`), normalized models and pure zero-`vscode` analytics (`core.ts`, `vocabulary.ts`, `fingerprint.ts`, `analytics/`), bounded `ExecutionResultStore` (`store.ts`), sidebar (`sidebarProvider.ts`), and webview (`webview/`).
-- **`src/webview/`**, **`src/utils/`**, **`src/cli/`**: Shared webview CSP/XSS/theme/a11y/messaging/state-persistence primitives (`src/webview/`), cross-platform URI canonicalization, ReDoS-safe regexes, non-blocking fs probes, and Workspace Trust guards (`src/utils/`), and the standalone CLI + SARIF 2.1.0 reporter (`src/cli/`).
+- **`src/executionInspector/`**: Framework-independent `ExecutionAdapter` and `ExecutionAdapterRegistry`
+  (`adapter.ts`, `defaultAdapters.ts`, `behaveAdapter.ts`, `pytestBddAdapter.ts`, `pytestBddReporter.ts`,
+  `pytestOutcomes.ts`), normalized models and pure zero-`vscode` analytics/exporters (`core.ts`,
+  `vocabulary.ts`, `fingerprint.ts`, `analytics/`), bounded `ExecutionResultStore` (`store.ts`), sidebar
+  (`sidebarProvider.ts`), and webview (`webview/`).
+- **`src/webview/`**, **`src/utils/`**, **`src/cli/`**: Shared webview CSP/XSS/theme/a11y/messaging/state-persistence primitives (`src/webview/`), cross-platform URI canonicalization, ReDoS-safe regexes, pinned Python BDD toolchain matrix (`toolchainMatrix.ts`), non-blocking fs probes, and Workspace Trust guards (`src/utils/`), and the standalone CLI + SARIF 2.1.0 reporter (`src/cli/`).
 
 ### Architecture Rules
 
@@ -137,7 +146,7 @@ npm run check:marketplace
 ### Coverage & Test Quality Matrix
 
 CI runs `npm run coverage` on Linux (`c8` filtered to production `src/**/*.ts` via `scripts/filter-lcov.js`) and enforces both line coverage (`MIN_COVERAGE`, default `70%`) and branch coverage (`MIN_BRANCH_COVERAGE`, default `75%`) in `.github/scripts/report-coverage.sh`.
-Baseline v1.8.9 coverage stands at `95.11%` lines, `91.50%` functions, and `100%` branches across `1,200+` Extension Host tests (`160` suites) plus cross-OS E2E suites.
+Baseline `v1.9.0` coverage exceeds `85%` lines and `75%` branches across `1,550+` Extension Host tests plus pure Node analytics (`npm run test:analytics`), current-stable VS Code (`npm run test:stable`), pinned Python BDD matrix (`npm run test:python-matrix`), mixed-workspace benchmarks (`npm run bench:mixed`), and cross-OS E2E suites.
 
 | Critical Behavior Area | Primary Test Suites | Audited Gap Status |
 | --- | --- | --- |
@@ -146,12 +155,13 @@ Baseline v1.8.9 coverage stands at `95.11%` lines, `91.50%` functions, and `100%
 | **Navigation, Hover, Completion & Refactoring** | `navigationProvidersValidation.test.ts`, `intellisenseRankingAccuracy.test.ts`, `multilingualStepRename.test.ts`, `pythonStepRenameRangePrecision.test.ts`, `integrationHover.test.ts` | Closed: replaced 0-assertion, 4s sleep in `integrationHover.test.ts` with polling, `try/finally` cleanup, and real assertions. |
 | **Workspace Graph, Config & Anti-Patterns** | `graph.test.ts`, `configSync.test.ts`, `configValidationMessages.test.ts`, `multiRootWorkspaceIsolation.test.ts`, `antiPatternDiagnostics.test.ts` | Closed: replaced vacuous assertions in `graph.test.ts` and `antiPatternDiagnostics.test.ts` and removed 2s blind sleep in `configSync.test.ts`. |
 | **Native Testing & Execution Inspector** | `testController.test.ts`, `executionContracts.test.ts`, `executionAnalyticsPure.test.ts`, `executionEmptyErrorStates.test.ts`, `outlineParameterInsights.test.ts`, `terminologyIconsAudit.test.ts` | Verified: pure zero-`vscode` analytics suites plus full Extension Host and webview integration checks. |
+| **Multi-Framework (`pytest-bdd`) & Mixed** | `frameworkOwnership.test.ts`, `pytestBddCollection.test.ts`, `pytestBddExecutionAdapter.test.ts`, `mixedWorkspacePlatformMatrix.test.ts`, `behaveSharedRegressionGuard.test.ts` | Verified: live pinned Behave + `pytest-bdd` minimum (`3.10`) and current (`3.13`) matrix pairs, mixed multi-root isolation, and Behave regression guards. |
 | **Security, Trust, CSP, CLI & Packaging** | `workspaceTrustEnforcement.test.ts`, `webviewCspAudit.test.ts`, `unsafeHtmlRenderingPrevention.test.ts`, `processExecutionSecurity.test.ts`, `cliSecurityValidation.test.ts`, `vsixPackageAudit.test.ts` | Verified: negative paths, boundary validation, and supply-chain gates covered across unit and subprocess tests. |
 
 Run `npm run check:test-quality` (`node scripts/audit-test-quality.js`) to detect unallowlisted skipped tests (`benchmark.perf.test.ts` is the sole allowlisted opt-in `RUN_BENCHMARKS=true` suite), vacuous `assert.ok(true)` assertions, zero-assertion suites, mock-only swallowed failures, and flaky multi-second sleeps.
 
 ### CLI Build & Conformance Tests
-To bundle the standalone CLI package (`dist-cli/`) and verify CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
+To bundle the self-contained, zero-runtime-dependency standalone CLI package (`dist-cli/`, verified to require only Node.js built-in modules) and check CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
 ```bash
 npm run build:cli
 node dist-cli/cli.js --version
@@ -188,7 +198,8 @@ The CI/CD pipeline ensures that all code meets our quality and security standard
 To prevent supply-chain attacks, **all third-party GitHub Actions must be pinned to a full 40-character commit SHA**, not a mutable tag or branch (e.g., `@v2` or `@main`).
 This guarantees that the exact execution logic cannot be silently altered by an upstream provider.
 - You must leave a readable comment next to the SHA indicating the intended version/tag (e.g., `# v2.1.0`).
-- If you add or modify a GitHub workflow, run `npm run check:workflows` (`node scripts/test-workflow-policy.js`) locally—the same check is also enforced automatically in CI via `.github/workflows/lint.yml`—to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
+- `.github/actions/setup-build/action.yml` pins `actions/setup-node` to `v7.2.0` (`node24` runtime) and sets `package-manager-cache: false` on its clean release step (`inputs.use-cache != 'true'`) so automatic caching cannot re-enable during release builds.
+- If you add or modify a GitHub workflow, run `npm run check:workflows` (`node scripts/test-workflow-policy.js`) locally (the same check is also enforced automatically in CI via `.github/workflows/lint.yml`) to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
 
 Coverage reporting and other QA gates are handled by these rigorously pinned actions.
 
@@ -199,6 +210,11 @@ All workflows enforce:
 - **Isolated PR Concurrency & Safe Deployments**: PR workflows scope concurrency by `${{ github.event.pull_request.number || github.ref }}` so concurrent PRs never cancel each other, multi-trigger workflows cancel only stale PR runs (`github.event_name == 'pull_request'`) while preserving `main` push runs, and deployment workflows (`release.yml`, `pages.yml`) set `cancel-in-progress: false`.
 - **Truthful Canceled-Job & Matrix Status**: Multi-OS matrices set `strategy.fail-fast: false`, every job defines `timeout-minutes`, required failures never use `continue-on-error: true` or shell failure swallowing, and test result publishers guard with `!cancelled() && (success() || failure())` so canceled jobs never post misleading check runs.
 - **Fresh Caches & Traceable Release Artifacts**: The E2E `.vscode-test` cache key hashes both `package-lock.json` and `.vscode-test.js` with zero fallback `restore-keys` so cache misses download cleanly without stale binaries, and `release.yml` binds its candidate artifact to `release-candidate-${{ github.sha }}` with explicit `--expected-commit` verification.
+- **Split-Job Pages Deployment (`pages.yml`)**: Documentation builds run in an unprivileged `build` job (`contents: read`) that uploads the `github-pages` artifact, while a separate `deploy` job (`needs: build`) holds `pages: write` and `id-token: write` to run `actions/deploy-pages`.
+  Separating these jobs prevents back-to-back artifact metadata lookup race conditions and isolates Pages OIDC tokens from Python dependency installation.
+- **Dry-Run-Safe Pages Triggers (`pages.yml`)**: Because `release.yml` creates GitHub Releases with `GITHUB_TOKEN` (which suppresses `on: release` triggers), `pages.yml` listens to `workflow_run` for `📦 Create Release` and runs a read-only `check-trigger` gate (`contents: read`, `actions: read`).
+  The gate confirms the `🚀 Ensure GitHub Release` step succeeded before running `build` and `deploy`, automatically skipping `dry_run: true` runs while keeping manual `workflow_dispatch` on `main` available.
+- **Combined Marketplace + Open VSX Badge (`badges.yml`)**: Runs daily on `main` (and via `workflow_dispatch`) using `scripts/update-download-badge.js` to sum VS Code Marketplace (`install + updateCount`) and Open VSX (`downloadCount`) downloads, publishing `downloads.json` solely to the orphan `badges` branch via `GITHUB_TOKEN` so `main` history stays clean.
 
 ---
 
@@ -212,7 +228,7 @@ npm run verify:vsix
 
 ### Validating Bundled Resources & Clean-Profile Installation
 
-To confirm the packaged `.vsix` runs independently of the source tree (including icons, JSON schemas, TextMate grammar, offline `assets/vendor/chart.umd.min.js`, walkthrough media, and `assets/vscode_behave_formatter.py`), install it into a clean isolated VS Code profile (for example under a directory containing spaces):
+To confirm the packaged `.vsix` runs independently of the source tree (including icons, JSON schemas, TextMate grammar, offline `assets/vendor/chart.umd.min.js`, walkthrough media, `assets/vscode_behave_formatter.py`, `assets/vscode_pytest_bdd_collector.py`, and `assets/vscode_pytest_bdd_reporter.py`), install it into a clean isolated VS Code profile:
 
 ```bash
 npx vsce package --out /tmp/gherkin-powertools.vsix
@@ -237,7 +253,7 @@ To execute two consecutive clean production VSIX builds in an isolated fresh env
 npm run verify:reproducible-build
 ```
 
-**Nondeterministic VSIX Metadata Explained**: Two clean builds from the same commit produce 100% byte-identical decompressed file payloads across all 37 archived entries, verified by a deterministic canonical `contentDigest` recorded alongside toolchain versions in `provenance.json`.
+**Nondeterministic VSIX Metadata Explained**: Two clean builds from the same commit produce 100% byte-identical decompressed file payloads across all 39 archived entries, verified by a deterministic canonical `contentDigest` recorded alongside toolchain versions in `provenance.json`.
 The outer `.vsix` container SHA-256 can still differ across runs or operating systems because `@vscode/vsce` (`yazl`) stamps wall-clock DOS `mtime` timestamps into ZIP headers for freshly generated files (`extension/dist/extension.js`, `[Content_Types].xml`, `extension.vsixmanifest`) and writes non-deterministic async entry order.
 Cross-OS builds also differ in ZIP `versionMadeBy`, file-mode attributes, and Git checkout line endings (`CRLF` vs `LF`) when `core.autocrlf` differs across platforms.
 Comparing both `contentDigest` and per-entry SHA-256 digests isolates real functional drift from benign ZIP container metadata.
@@ -267,7 +283,7 @@ node scripts/smoke-test-release-candidate.js --mode verify --artifact-dir /tmp/r
 
 - **Rebuild / Retest Discipline**: Rebuilding a candidate automatically invalidates any previous `smoke-test-report.json`. Any commit mismatch (`STALE_COMMIT`), VSIX hash mismatch (`STALE_ARTIFACT_HASH`), or outdated smoke report (`STALE_SMOKE_REPORT`) fails verification and blocks the release gate until the newly built `.vsix` passes smoke testing.
 - **Automated Coverage**: `src/test/suite/releaseCandidateSmokeTesting.test.ts` covers normal RC build/install/smoke verification, failed smoke tests, candidate rebuild invalidation, and stale artifact rejection without leaving inconsistent state.
-- **Release Rollback & Recovery**: For stop-publish steps, post-release regression triage, verified previous-version installation (`v1.8.8`), Git-tag rebuild fallbacks, and forward corrective patch releases (`v1.8.10`), see `docs/release_recovery.md` and run `npm run check:recovery`.
+- **Release Rollback & Recovery**: For stop-publish steps, post-release regression triage, verified previous-version installation (`v1.8.9`), Git-tag rebuild fallbacks, and forward corrective patch releases (`v1.9.1`), see `docs/release_recovery.md` and run `npm run check:recovery`.
 
 ---
 
@@ -306,23 +322,29 @@ To ensure high-quality, secure releases, we use an explicit two-step release arc
 
 3. **What happens automatically (Mandatory Release Quality Gate)**:
    - **`build-and-validate` (unprivileged, no cache)**:
-     Compiles and bundles the extension (`setup-build` with `use-cache: 'false'`) and runs `typecheck`, `lint`, `check:config`, `check:test-quality`, `check:release-gate`, `check:workflows`, `check:security`, `npm audit --omit=dev --audit-level=high`, `check:deps`, `test:analytics`, `test`, and `test:e2e`.
-     It then builds and smoke-tests the standalone CLI (including SARIF output), packages and audits the `.vsix` (`vsce package`, `verify:vsix`), generates cryptographic provenance and changelog notes (`scripts/verify-release-candidate.js`), and uploads `*.vsix`, `provenance.json`, `checksums.txt`, and `release_notes.md` with `if-no-files-found: error`.
+     Compiles and bundles the extension (`setup-build` with `use-cache: 'false'`) and provisions isolated Python `3.13` Behave and `pytest-bdd` virtualenvs.
+     Runs all static policy gates (`typecheck`, `lint`, `check:config`, `check:test-quality`, `check:release-gate`, `check:reproducible-build`, `check:ci-reliability`, `check:release-notes`, `check:media`, `check:marketplace`, `check:recovery`, `check:workflows`, `check:security`).
+     It also runs `npm audit --omit=dev --audit-level=high`, `check:deps`, `test:analytics`, `test`, `test:stable`, and `test:e2e`.
+     It then builds and smoke-tests the standalone CLI across both Behave and `pytest-bdd` fixtures (including SARIF 2.1.0 output), packages and audits the `.vsix` (`vsce package`, `verify:vsix`), and generates provenance and changelog notes (`scripts/verify-release-candidate.js`).
+     Finally, it runs strict isolated-profile VSIX smoke testing (`scripts/smoke-test-release-candidate.js --mode smoke --require-vscode-cli --write-report`) and uploads `*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`, and `smoke-test-report.json` with `if-no-files-found: error`.
+   - **`python-bdd-matrix` (unprivileged, `contents: read`, `fail-fast: false`)**:
+     Runs `npm run test:python-matrix` across all 4 mandatory OS/toolchain legs (`ubuntu-latest` and `windows-latest` × minimum Python `3.10` and current Python `3.13` Behave + `pytest-bdd` pairs) and uploads SHA-bound JSON attestations via `scripts/release-quality-gate.js --mode record-matrix`.
    - **`release-quality-gate` (unprivileged, `if: always()`)**:
-     Independently runs `scripts/release-quality-gate.js --mode gate` without `npm ci` to verify every required upstream job succeeded (blocking `failure`, `cancelled`, `skipped`, or missing status).
-     It also verifies that `release.yml` contains zero failure-ignoring bypasses (`continue-on-error: true`, `|| true`, `; true`, `set +e`) and that every required release candidate artifact (`*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`) is present, non-empty, version-matched, and SHA-256 verified.
-   - **`publish` (privileged, gated on `needs: [build-and-validate, release-quality-gate]`)**:
-     Cannot run unless both `build-and-validate` and `release-quality-gate` succeed.
+     Independently runs `scripts/release-quality-gate.js --mode gate --require-smoke-report --require-matrix-reports --matrix-reports-dir ...` without `npm ci` to verify every required upstream job (`build-and-validate`, `python-bdd-matrix`) succeeded (blocking `failure`, `cancelled`, `skipped`, or missing status).
+     It also verifies that `release.yml` contains zero failure-ignoring bypasses (`continue-on-error: true`, `|| true`, `; true`, `set +e`) and that all 4 mandatory Python BDD matrix attestations match the exact candidate SHA.
+     Every required release candidate artifact (`*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`, `smoke-test-report.json`) must be present, non-empty, version-matched, and SHA-256 verified.
+   - **`publish` (privileged, gated on `needs: [build-and-validate, python-bdd-matrix, release-quality-gate]`)**:
+     Cannot run unless `build-and-validate`, `python-bdd-matrix`, and `release-quality-gate` all succeed.
      Re-verifies artifact provenance (`scripts/verify-publish-artifact.js`), enforces `refs/heads/main` for live publishes (`dry_run=false`), and creates the Git Tag, GitHub Release, and VSIX asset upload.
 
 4. **Branch Protection & Ruleset Alignment (`main`)**:
    - The `Core Integrity Governance` ruleset on `main` enforces pull request review, code owner approval, review thread resolution, and non-fast-forward / deletion protection.
-   - When configuring required status checks in the repository ruleset for `main`, require the core PR checks from `lint.yml` (`Lint & Check Config`, `Security & Dependency Audit`, `Workflow Supply-Chain Audit`) and `test.yml` (`Unit & Integration Tests (ubuntu-latest)`, `Stable VS Code Compatibility`) so failing quality gates block merges before a release can be cut.
+   - When configuring required status checks in the repository ruleset for `main`, require the core PR checks from `lint.yml` (`Lint & Compile`) and `test.yml` (`Run Tests (ubuntu-latest)`, `Run Current Stable VS Code Compat (ubuntu-latest)`, `Python BDD Minimum Matrix (ubuntu-latest)`) so failing quality gates block merges before a release can be cut.
    - Run `npm run check:release-gate` locally (also enforced automatically in `lint.yml` and `release.yml`) whenever modifying release scripts or `.github/workflows/release.yml`.
 
 5. **Mandatory Manual Release Checks (Pre-Publish Sign-Off)**:
    Automated gates cannot observe interactive host UX or external Marketplace state. Before running `Create Release` with `dry_run=false`, a maintainer must explicitly verify:
-   - **Interactive Debugging Smoke Check**: Launch at least one Behave scenario with a Python breakpoint via VS Code Debug (`ms-python.python`) in a real workspace and confirm the debugger stops, resumes, and reconciles status in the Execution Inspector.
+   - **Interactive Debugging Smoke Check**: Launch at least one Behave scenario and one `pytest-bdd` scenario with a Python breakpoint via VS Code Debug (`ms-python.debugpy` / `ms-python.python`) in a real workspace and confirm the debugger stops, resumes, and reconciles status in the Execution Inspector.
    - **Clean-Room VSIX Install & Upgrade Check**: Install the candidate `.vsix` from the dry-run artifact in an isolated VS Code profile (both clean install and upgrade from the previous published version) and confirm settings migration, activation, and zero unexpected console errors.
    - **Marketplace & Release Notes Visual Review**: Confirm `README.md`, `CHANGELOG.md`, screenshots/icons, and generated `release_notes.md` render cleanly with accurate version numbers and no broken links.
    - **Explicit Dry-Run Verification**: Run the **Create Release** workflow with `dry_run=true` first and inspect the passing `release-quality-gate` summary and candidate SHA-256 checksum before triggering the live publish.

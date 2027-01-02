@@ -34,13 +34,13 @@ export async function showCommandCenter() {
             commandId: GherkinPowerToolsCommands.runScenario.id
         },
         {
-            label: '$(gear) Edit Feature...',
-            description: 'Run feature with custom arguments',
+            label: '$(gear) Edit Feature Test Arguments…',
+            description: 'Edit runner arguments without starting a test run',
             commandId: GherkinPowerToolsCommands.runFeatureWithArgs.id
         },
         {
-            label: '$(gear) Edit Scenario...',
-            description: 'Run scenario with custom arguments',
+            label: '$(gear) Edit Scenario Test Arguments…',
+            description: 'Edit runner arguments without starting a test run',
             commandId: GherkinPowerToolsCommands.runScenarioWithArgs.id
         },
         {
@@ -68,6 +68,11 @@ export async function showCommandCenter() {
             label: '$(add) Create Step Definition',
             description: 'Generate Python code for undefined step',
             commandId: GherkinPowerToolsCommands.createStepDefinition.id
+        },
+        {
+            label: '$(sparkle) Create All Missing Step Definitions',
+            description: 'Generate Python stubs for all undefined steps in this feature file',
+            commandId: GherkinPowerToolsCommands.createAllMissingStepDefinitions.id
         },
 
         // Analysis & Diagnostics
