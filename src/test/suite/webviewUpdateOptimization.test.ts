@@ -5,9 +5,11 @@ import { ExecutionResultStore } from '../../executionInspector/store';
 import {
     ExecutionInspectorController,
     InspectorHostMessage,
+    LAZY_SCENARIO_DETAIL_THRESHOLD,
     buildInspectorSnapshot,
     getExecutionInspectorScript,
-    validateInspectorHostMessage
+    validateInspectorHostMessage,
+    validateInspectorMessage
 } from '../../executionInspector/inspectorPanel';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
 
@@ -764,6 +766,456 @@ suite('Webview Snapshot & Rendering Update Optimization Test Suite', () => {
                 `${changedSnapshot.selectedRun.scenarios[1].id}#step:0`,
                 'Timeline should advance selectedStepId to the newly selected scenario step'
             );
+        } finally {
+            store.dispose();
+        }
+    });
+
+    test('Large runs defer unselected scenario details and closed run output while keeping small runs eager and counts/clusters exact', () => {
+        const smallStore = new ExecutionResultStore({ maxCompletedRuns: 3 });
+        const largeStore = new ExecutionResultStore({ maxCompletedRuns: 3 });
+        try {
+            seedRunWithScenarios(smallStore, 'run-small-100', LAZY_SCENARIO_DETAIL_THRESHOLD, true);
+            smallStore.applyEvent({ type: 'output_appended', runId: 'run-small-100', text: 'small run log\n' });
+            const smallSnap = buildInspectorSnapshot(smallStore, undefined, true);
+            assert.strictEqual(smallSnap.selectedRun?.scenarios.length, LAZY_SCENARIO_DETAIL_THRESHOLD);
+            assert.ok(
+                smallSnap.selectedRun!.scenarios.every(sc => sc.detailsDeferred !== true && sc.steps.length === 1),
+                'Runs at or below LAZY_SCENARIO_DETAIL_THRESHOLD must stay eager with full steps'
+            );
+            assert.strictEqual(smallSnap.selectedRun?.outputDeferred, undefined);
+            assert.ok(smallSnap.selectedRun?.output.includes('small run log'));
+
+            // Seed a large run (> threshold) with failures, stack traces, and run/scenario output
+            const largeCount = LAZY_SCENARIO_DETAIL_THRESHOLD + 200;
+            const runId = 'run-large-lazy';
+            largeStore.applyEvent({
+                type: 'run_started',
+                runId,
+                name: 'Large Lazy Suite',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///ws/perf',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: largeCount,
+                timestamp: 20_000
+            });
+            for (let i = 0; i < largeCount; i++) {
+                const scId = `file:///ws/perf/f${i % 10}.feature#scenario:${(i + 1) * 4}`;
+                const isFail = i % 20 === 0;
+                largeStore.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId,
+                    scenario: {
+                        id: scId,
+                        featureId: `file:///ws/perf/f${i % 10}.feature`,
+                        featureName: `Feature ${i % 10}`,
+                        featureUri: `file:///ws/perf/f${i % 10}.feature`,
+                        scenarioId: scId,
+                        scenarioName: `Scenario ${i + 1}`,
+                        isOutlineExample: false,
+                        tags: ['@regression'],
+                        line: (i + 1) * 4
+                    }
+                });
+                for (let s = 0; s < 3; s++) {
+                    const failStep = isFail && s === 2;
+                    largeStore.applyEvent({
+                        type: 'step_finished',
+                        runId,
+                        scenarioId: scId,
+                        stepId: `${scId}#step:${s}`,
+                        index: s,
+                        keyword: s === 0 ? 'Given' : (s === 1 ? 'When' : 'Then'),
+                        text: `step ${s} for scenario ${i + 1} with payload ${'p'.repeat(40)}`,
+                        status: failStep ? 'failed' : 'passed',
+                        durationMs: 4,
+                        error: failStep ? {
+                            message: `AssertionError: mismatch on case ${i + 1} token=secret_val_${i}`,
+                            exceptionType: 'AssertionError',
+                            stackTrace: `Traceback (most recent call last):\n  File "/ws/perf/steps/s.py", line 42, in check\n    assert False\nAssertionError: mismatch on case ${i + 1}`
+                        } : undefined,
+                        endTime: 20_010 + i * 5 + s
+                    });
+                }
+                largeStore.applyEvent({
+                    type: 'output_appended',
+                    runId,
+                    scenarioId: scId,
+                    text: `scenario log ${i} ${'L'.repeat(120)}\n`
+                });
+                largeStore.applyEvent({
+                    type: 'scenario_finished',
+                    runId,
+                    scenarioId: scId,
+                    status: isFail ? 'failed' : 'passed',
+                    durationMs: 12,
+                    endTime: 20_020 + i * 5
+                });
+            }
+            largeStore.applyEvent({ type: 'run_finished', runId, timestamp: 25_000 });
+
+            // Overview tab with output drawer closed defers unselected scenario steps/output and run output
+            largeStore.selectTab('overview');
+            largeStore.setShowOutput(false);
+            const lazyOverviewSnap = buildInspectorSnapshot(largeStore, undefined, true);
+            const detail = lazyOverviewSnap.selectedRun!;
+            assert.strictEqual(detail.counts.total, largeCount);
+            assert.strictEqual(detail.counts.failed, Math.ceil(largeCount / 20));
+            assert.ok(detail.failureClusters.length > 0, 'Failure clusters must remain populated in deferred snapshots');
+            assert.strictEqual(detail.outputDeferred, true, 'Closed Output Drawer must defer run.output on large runs');
+            assert.strictEqual(detail.output, '');
+            assert.strictEqual(detail.hasOutput, true);
+
+            const deferredCount = detail.scenarios.filter(sc => sc.detailsDeferred === true).length;
+            assert.strictEqual(deferredCount, largeCount, 'Unselected overview scenarios should all be deferred');
+            const firstDeferredFail = detail.scenarios.find(sc => sc.status === 'failed')!;
+            assert.strictEqual(firstDeferredFail.steps.length, 0);
+            assert.strictEqual(firstDeferredFail.stepCount, 3);
+            assert.deepStrictEqual(firstDeferredFail.stepCounts, { passed: 2, failed: 1, skipped: 0 });
+            assert.ok(firstDeferredFail.failedStepSummary?.text.includes('step 2'));
+            assert.ok(firstDeferredFail.error?.message.includes('AssertionError: mismatch on case 1'));
+            assert.strictEqual(firstDeferredFail.error?.stackTrace, undefined, 'Deferred failures must omit full stackTrace until selected');
+            assert.strictEqual(firstDeferredFail.output, '');
+            assert.strictEqual(firstDeferredFail.hasOutput, true);
+
+            // Opening on Failures tab hydrates the active failed scenario eagerly while keeping other scenarios compact
+            largeStore.selectTab('failures');
+            const lazyFailuresSnap = buildInspectorSnapshot(largeStore, undefined, true);
+            const hydratedFail = lazyFailuresSnap.selectedRun!.scenarios.find(sc => sc.id === firstDeferredFail.id)!;
+            assert.strictEqual(hydratedFail.detailsDeferred, false);
+            assert.strictEqual(hydratedFail.steps.length, 3);
+            assert.ok(hydratedFail.steps[2].error?.stackTrace?.includes('Traceback'));
+            const otherDeferred = lazyFailuresSnap.selectedRun!.scenarios.filter(sc => sc.detailsDeferred === true);
+            assert.strictEqual(otherDeferred.length, largeCount - 1);
+
+            // Opening Output Drawer eagerly includes run.output without requiring an extra round-trip
+            largeStore.setShowOutput(true);
+            const openOutputSnap = buildInspectorSnapshot(largeStore, undefined, true);
+            assert.strictEqual(openOutputSnap.selectedRun?.outputDeferred, undefined);
+            assert.ok(openOutputSnap.selectedRun!.output.includes('scenario log 0'));
+        } finally {
+            smallStore.dispose();
+            largeStore.dispose();
+        }
+    });
+
+    test('On-demand scenario_detail_patch and run_output_patch hydrate details, redact secrets, validate protocol, and discard stale run/revision requests', async () => {
+        const store = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        const { fakeSymbolCache, fakeRunner } = createStubDeps();
+        const origCreate = vscode.window.createWebviewPanel;
+        const harness = createMockWebviewPanel();
+        (vscode.window as any).createWebviewPanel = () => harness.panel;
+
+        const controller = new ExecutionInspectorController(store, fakeSymbolCache, fakeRunner, 20);
+        try {
+            const count = LAZY_SCENARIO_DETAIL_THRESHOLD + 40;
+            seedRunWithScenarios(store, 'run-lazy-1', count, false);
+            const targetSc = store.getRun('run-lazy-1')!.scenarios[15];
+            store.applyEvent({
+                type: 'output_appended',
+                runId: 'run-lazy-1',
+                scenarioId: targetSc.id,
+                text: '\x1b[33mrun-1 log password=TopSecret999\x1b[0m\n'
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'run-lazy-1', timestamp: 50_000 });
+
+            controller.open({ tab: 'overview', showOutput: false });
+            await controller.handleWebviewMessage({ protocolVersion: 1, type: 'ready' });
+
+            const readyMsg = harness.postedMessages[harness.postedMessages.length - 1];
+            assert.strictEqual(readyMsg.type, 'snapshot');
+            const activeRevision = readyMsg.type === 'snapshot' ? readyMsg.payload.revision : undefined;
+            assert.ok(typeof activeRevision === 'number' && activeRevision >= 2, 'Snapshot must carry monotonic revision');
+
+            // Protocol validation checks for new client and host messages
+            assert.ok(validateInspectorMessage({
+                protocolVersion: 1,
+                type: 'requestScenarioDetail',
+                runId: 'run-lazy-1',
+                revision: activeRevision,
+                scenarioId: targetSc.id
+            }, { requireProtocolVersion: true }));
+            assert.strictEqual(validateInspectorMessage({
+                protocolVersion: 1,
+                type: 'requestScenarioDetail',
+                runId: 'run-lazy-1',
+                revision: 0,
+                scenarioId: targetSc.id
+            }), undefined);
+            assert.strictEqual(validateInspectorMessage({
+                protocolVersion: 1,
+                type: 'requestRunOutput',
+                runId: 'run-lazy-1',
+                revision: activeRevision,
+                extra: true
+            }), undefined);
+
+            // 1. Valid requestScenarioDetail returns a validated, redacted scenario_detail_patch
+            const countBeforeDetail = harness.postedMessages.length;
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'requestScenarioDetail',
+                runId: 'run-lazy-1',
+                revision: activeRevision!,
+                scenarioId: targetSc.id
+            });
+            assert.strictEqual(harness.postedMessages.length, countBeforeDetail + 1);
+            const detailPatch = harness.postedMessages[harness.postedMessages.length - 1];
+            assert.strictEqual(detailPatch.type, 'scenario_detail_patch');
+            assert.ok(validateInspectorHostMessage(detailPatch), 'scenario_detail_patch must pass host validation');
+            if (detailPatch.type === 'scenario_detail_patch') {
+                assert.strictEqual(detailPatch.runId, 'run-lazy-1');
+                assert.strictEqual(detailPatch.revision, activeRevision);
+                assert.strictEqual(detailPatch.scenario.id, targetSc.id);
+                assert.strictEqual(detailPatch.scenario.detailsDeferred, false);
+                assert.strictEqual(detailPatch.scenario.steps.length, 1);
+                assert.ok(!detailPatch.scenario.output.includes('TopSecret999'), 'Hydrated scenario output must redact secrets');
+                assert.ok(!detailPatch.scenario.output.includes('\x1b['), 'Hydrated scenario output must strip ANSI codes');
+            }
+
+            // 2. Valid requestRunOutput returns a validated, redacted run_output_patch
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'requestRunOutput',
+                runId: 'run-lazy-1',
+                revision: activeRevision!
+            });
+            const outPatch = harness.postedMessages[harness.postedMessages.length - 1];
+            assert.strictEqual(outPatch.type, 'run_output_patch');
+            assert.ok(validateInspectorHostMessage(outPatch), 'run_output_patch must pass host validation');
+            if (outPatch.type === 'run_output_patch') {
+                assert.strictEqual(outPatch.runId, 'run-lazy-1');
+                assert.strictEqual(outPatch.revision, activeRevision);
+                assert.ok(!outPatch.output.includes('TopSecret999'), 'Hydrated run output must redact secrets');
+                assert.ok(outPatch.output.includes('run-1 log'));
+            }
+            assert.strictEqual(controller.getUpdateMetrics().detailPatchesSent, 2);
+
+            // 3. Stale revision and wrong runId requests are strictly ignored on the host
+            const countBeforeStale = harness.postedMessages.length;
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'requestScenarioDetail',
+                runId: 'run-lazy-1',
+                revision: activeRevision! - 1,
+                scenarioId: targetSc.id
+            });
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'requestRunOutput',
+                runId: 'run-lazy-other',
+                revision: activeRevision!
+            });
+            assert.strictEqual(harness.postedMessages.length, countBeforeStale, 'Stale detail requests must not post messages');
+            assert.strictEqual(controller.getUpdateMetrics().staleDetailRequestsIgnored, 2);
+
+            // 4. Switching runs advances revision and discards requests for the previous run
+            seedRunWithScenarios(store, 'run-lazy-2', count, true);
+            await controller.handleWebviewMessage({ protocolVersion: 1, type: 'selectRun', runId: 'run-lazy-2' });
+            const countAfterSwitch = harness.postedMessages.length;
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'requestScenarioDetail',
+                runId: 'run-lazy-1',
+                revision: activeRevision!,
+                scenarioId: targetSc.id
+            });
+            assert.strictEqual(harness.postedMessages.length, countAfterSwitch, 'Late detail request from previous run must be discarded');
+            assert.strictEqual(controller.getUpdateMetrics().staleDetailRequestsIgnored, 3);
+        } finally {
+            (vscode.window as any).createWebviewPanel = origCreate;
+            controller.dispose();
+            store.dispose();
+        }
+    });
+
+    test('Client webview requests deferred scenario/output details on demand and discards late responses after run switch or resync', () => {
+        const store = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        try {
+            const count = LAZY_SCENARIO_DETAIL_THRESHOLD + 25;
+            seedRunWithScenarios(store, 'run-client-1', count, true);
+            store.applyEvent({ type: 'output_appended', runId: 'run-client-1', text: 'CLIENT_FULL_RUN_LOG\n' });
+            store.selectTab('overview');
+            store.setShowOutput(false);
+
+            const initialSnap = buildInspectorSnapshot(store, undefined, true, undefined, Date.now(), undefined, 1);
+            const targetSc = initialSnap.selectedRun!.scenarios[10];
+            assert.strictEqual(targetSc.detailsDeferred, true);
+            assert.strictEqual(initialSnap.selectedRun!.outputDeferred, true);
+
+            const clientScript = getExecutionInspectorScript(initialSnap);
+            let mainHtml = '';
+            let outputHtml = '';
+            let slotsReady = false;
+            const makeEl = (id: string) => ({
+                id,
+                scrollTop: 0,
+                scrollHeight: 100,
+                clientHeight: 100,
+                get innerHTML() {
+                    if (id === 'ei-main-content') { return mainHtml; }
+                    if (id === 'ei-output-slot') { return outputHtml; }
+                    return '';
+                },
+                set innerHTML(v: string) {
+                    if (id === 'app') { slotsReady = v.includes('ei-toolbar-slot'); }
+                    if (id === 'ei-main-content') { mainHtml = v; }
+                    if (id === 'ei-output-slot') { outputHtml = v; }
+                },
+                textContent: '',
+                getAttribute: () => null,
+                setAttribute: () => {},
+                removeAttribute: () => {},
+                contains: () => false,
+                querySelector: () => null,
+                querySelectorAll: () => [],
+                focus: () => {},
+                classList: { add() {}, remove() {}, contains: () => false }
+            });
+            const els = new Map<string, any>([
+                ['app', makeEl('app')],
+                ['ei-toolbar-slot', makeEl('ei-toolbar-slot')],
+                ['ei-main-slot', makeEl('ei-main-slot')],
+                ['ei-main-content', makeEl('ei-main-content')],
+                ['ei-output-slot', makeEl('ei-output-slot')]
+            ]);
+            const messageListeners: Array<(evt: { data: unknown }) => void> = [];
+            const postedToHost: any[] = [];
+            const sandbox = {
+                acquireVsCodeApi: () => ({ postMessage: (m: unknown) => postedToHost.push(m) }),
+                document: {
+                    activeElement: null,
+                    getElementById: (id: string) => (id === 'app' || slotsReady ? els.get(id) ?? null : null),
+                    querySelector: () => null,
+                    querySelectorAll: () => [],
+                    addEventListener: () => {}
+                },
+                window: {
+                    innerWidth: 1200,
+                    innerHeight: 800,
+                    addEventListener: (type: string, fn: (evt: { data: unknown }) => void) => {
+                        if (type === 'message') { messageListeners.push(fn); }
+                    }
+                },
+                setInterval: () => 1,
+                clearInterval: () => {},
+                setTimeout: (fn: () => void) => { fn(); return 1; },
+                clearTimeout: () => {},
+                Date, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, RegExp, parseInt, decodeURIComponent
+            };
+
+            vm.runInNewContext(clientScript, sandbox);
+            const dispatch = (data: unknown) => {
+                for (const fn of messageListeners) { fn({ data }); }
+            };
+
+            // 1. Selecting a deferred scenario in Timeline triggers requestScenarioDetail with runId + revision + scenarioId
+            dispatch({
+                protocolVersion: 1,
+                type: 'selection_patch',
+                version: 2,
+                selection: {
+                    runId: 'run-client-1',
+                    tab: 'timeline',
+                    scenarioId: targetSc.id,
+                    showOutput: false
+                }
+            });
+            assert.ok(mainHtml.includes('Loading step timeline...'), 'Deferred timeline scenario must show loading state until hydrated');
+            const reqDetail = postedToHost.find(m => m.type === 'requestScenarioDetail');
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(reqDetail)), {
+                protocolVersion: 1,
+                type: 'requestScenarioDetail',
+                runId: 'run-client-1',
+                revision: 1,
+                scenarioId: targetSc.id
+            });
+
+            // 2. Late response from a wrong runId or stale revision is ignored without hydrating
+            const hydratedScenarioPayload = {
+                ...targetSc,
+                detailsDeferred: false,
+                steps: [{
+                    id: `${targetSc.id}#step:0`,
+                    index: 0,
+                    keyword: 'Given',
+                    text: 'HYDRATED_STEP_SENTINEL',
+                    status: 'passed',
+                    durationMs: 7
+                }]
+            };
+            dispatch({
+                protocolVersion: 1,
+                type: 'scenario_detail_patch',
+                version: 3,
+                runId: 'run-other',
+                revision: 1,
+                scenario: hydratedScenarioPayload
+            });
+            assert.ok(!mainHtml.includes('HYDRATED_STEP_SENTINEL'), 'Response for another runId must be discarded');
+
+            dispatch({
+                protocolVersion: 1,
+                type: 'scenario_detail_patch',
+                version: 4,
+                runId: 'run-client-1',
+                revision: 99,
+                scenario: hydratedScenarioPayload
+            });
+            assert.ok(!mainHtml.includes('HYDRATED_STEP_SENTINEL'), 'Response for mismatched revision must be discarded');
+
+            // 3. Matching (runId, revision) response hydrates steps and replaces loading state
+            dispatch({
+                protocolVersion: 1,
+                type: 'scenario_detail_patch',
+                version: 5,
+                runId: 'run-client-1',
+                revision: 1,
+                scenario: hydratedScenarioPayload
+            });
+            assert.ok(mainHtml.includes('HYDRATED_STEP_SENTINEL'), 'Valid scenario_detail_patch must render hydrated steps');
+
+            // 4. Opening Output Drawer requests run output; stale run_output_patch is rejected, matching one hydrates
+            dispatch({
+                protocolVersion: 1,
+                type: 'selection_patch',
+                version: 6,
+                selection: {
+                    runId: 'run-client-1',
+                    tab: 'timeline',
+                    scenarioId: targetSc.id,
+                    showOutput: true
+                }
+            });
+            assert.ok(outputHtml.includes('Loading execution output...'));
+            const reqOut = postedToHost.find(m => m.type === 'requestRunOutput');
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(reqOut)), {
+                protocolVersion: 1,
+                type: 'requestRunOutput',
+                runId: 'run-client-1',
+                revision: 1
+            });
+
+            dispatch({
+                protocolVersion: 1,
+                type: 'run_output_patch',
+                version: 7,
+                runId: 'run-client-1',
+                revision: 2,
+                output: 'STALE_OUTPUT_SHOULD_NOT_RENDER'
+            });
+            assert.ok(!outputHtml.includes('STALE_OUTPUT_SHOULD_NOT_RENDER'));
+
+            dispatch({
+                protocolVersion: 1,
+                type: 'run_output_patch',
+                version: 8,
+                runId: 'run-client-1',
+                revision: 1,
+                output: 'CLIENT_FULL_RUN_LOG\n'
+            });
+            assert.ok(outputHtml.includes('CLIENT_FULL_RUN_LOG'));
         } finally {
             store.dispose();
         }

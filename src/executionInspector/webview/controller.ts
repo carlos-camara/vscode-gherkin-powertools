@@ -41,9 +41,13 @@ import {
 } from './messageValidation';
 import {
     SourceFileLiveProbe,
+    assessSingleScenarioSourceFreshness,
     buildInspectorSnapshot,
+    buildRedactedRunOutput,
+    buildScenarioDetailView,
     probeRunSourceFilesAsync,
-    resolveSelectionForRun
+    resolveSelectionForRun,
+    resolveWorkspaceRootForRun
 } from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
 import {
@@ -82,6 +86,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private disposed = false;
 
     private updateVersion = 0;
+    private snapshotRevision = 0;
     private dirtyData = false;
     private dirtySelection = false;
     private deliveryDesynced = false;
@@ -101,6 +106,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         incrementalPatchesSent: 0,
         selectionPatchesSent: 0,
         outputPatchesSent: 0,
+        detailPatchesSent: 0,
+        staleDetailRequestsIgnored: 0,
         skippedWhileHidden: 0,
         droppedDeliveries: 0,
         coalescedEvents: 0,
@@ -241,7 +248,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         try {
             const nonce = generateWebviewNonce();
             const cspSource = panel.webview.cspSource || '';
-            const initialSnapshot = this.buildSnapshotForPanel();
+            const initialRevision = ++this.snapshotRevision;
+            const initialSnapshot = this.buildSnapshotForPanel(initialRevision);
             this.updateVersion = 1;
             this.dirtyData = false;
             this.dirtySelection = false;
@@ -501,7 +509,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             });
     }
 
-    private buildSnapshotForPanel(): InspectorSnapshot {
+    private buildSnapshotForPanel(revision: number): InspectorSnapshot {
         if (this.compareRunId && !this.store.getRun(this.compareRunId)) {
             this.compareRunId = undefined;
         }
@@ -520,7 +528,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true,
             this.uiState,
             Date.now(),
-            this.cachedSourceProbes
+            this.cachedSourceProbes,
+            revision
         );
     }
 
@@ -552,6 +561,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private cleanupPanel(): void {
         this.clearUpdateTimer();
         this.panel = undefined;
+        this.snapshotRevision = 0;
         this.dirtyData = false;
         this.dirtySelection = false;
         this.deliveryDesynced = false;
@@ -872,7 +882,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.metrics.skippedWhileHidden++;
             return;
         }
-        const payload = this.buildSnapshotForPanel();
+        const revision = ++this.snapshotRevision;
+        const payload = this.buildSnapshotForPanel(revision);
         const version = ++this.updateVersion;
         this.dirtyData = false;
         this.dirtySelection = false;
@@ -1136,6 +1147,68 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     this.store.setStepImplementationLocation(run.id, scenario.id, step.id, resolved);
                     this.pushUpdateImmediate();
                 }
+                return;
+            }
+
+            case 'requestScenarioDetail': {
+                const selectedRun = this.store.getSelectedRun();
+                if (!selectedRun || selectedRun.id !== msg.runId || msg.revision !== this.snapshotRevision) {
+                    this.metrics.staleDetailRequestsIgnored++;
+                    return;
+                }
+                const scenario = selectedRun.scenarios.find(s => s.id === msg.scenarioId);
+                if (!scenario) {
+                    this.metrics.staleDetailRequestsIgnored++;
+                    return;
+                }
+                if (!this.panel || !this.isPanelVisible()) {
+                    return;
+                }
+                const probes = this.cachedSourceProbesRunId === selectedRun.id ? this.cachedSourceProbes : undefined;
+                const freshness = assessSingleScenarioSourceFreshness(selectedRun, scenario, probes);
+                const scenarioView = buildScenarioDetailView(
+                    scenario,
+                    resolveWorkspaceRootForRun(selectedRun),
+                    freshness,
+                    true
+                );
+                const version = ++this.updateVersion;
+                this.metrics.incrementalPatchesSent++;
+                this.metrics.detailPatchesSent++;
+                this.postHostMessage({
+                    protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                    type: 'scenario_detail_patch',
+                    version,
+                    runId: selectedRun.id,
+                    revision: this.snapshotRevision,
+                    scenario: scenarioView
+                });
+                return;
+            }
+
+            case 'requestRunOutput': {
+                const selectedRun = this.store.getSelectedRun();
+                if (!selectedRun || selectedRun.id !== msg.runId || msg.revision !== this.snapshotRevision) {
+                    this.metrics.staleDetailRequestsIgnored++;
+                    return;
+                }
+                if (!this.panel || !this.isPanelVisible()) {
+                    return;
+                }
+                const output = buildRedactedRunOutput(selectedRun);
+                const version = ++this.updateVersion;
+                this.metrics.incrementalPatchesSent++;
+                this.metrics.detailPatchesSent++;
+                this.postHostMessage({
+                    protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                    type: 'run_output_patch',
+                    version,
+                    runId: selectedRun.id,
+                    revision: this.snapshotRevision,
+                    output,
+                    ...(selectedRun.outputTruncated !== undefined ? { outputTruncated: selectedRun.outputTruncated } : {}),
+                    ...(selectedRun.outputOmittedChars !== undefined ? { outputOmittedChars: selectedRun.outputOmittedChars } : {})
+                });
                 return;
             }
 

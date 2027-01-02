@@ -139,12 +139,12 @@ export function getFailuresViewScript(): string {
         const hasProcessOrHookError = Boolean(
             run.processError ||
             erroredScenarios.some(s =>
-                !s.steps ||
-                s.steps.length === 0 ||
+                (typeof s.stepCount === 'number' ? s.stepCount === 0 : (!s.steps || s.steps.length === 0)) ||
                 s.failureOrigin === 'setup' ||
                 s.failureOrigin === 'teardown' ||
                 s.failureOrigin === 'collection' ||
-                s.steps.some(st => st.isHook && isFail(st.status))
+                Boolean(s.failedStepSummary && s.failedStepSummary.isHook) ||
+                (s.steps && s.steps.some(st => st.isHook && isFail(st.status)))
             )
         );
         const erroredChipLabel = hasProcessOrHookError ? 'Process Errors' : 'Runtime Errors';
@@ -300,8 +300,9 @@ export function getFailuresViewScript(): string {
         const activeOriginLabel = failureOriginLabel(selectedOrigin, selected.failurePhase || (activeError && activeError.phase));
         const activeAnnLabel = outcomeAnnotationLabel(selected.outcomeAnnotation);
         const selectedCluster = clusters.find(cl => cl.scenarioIds && cl.scenarioIds.includes(selected.id)) || null;
-        const isDeletedFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
-        const isStaleFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'modified');
+        const selectedFreshness = getScenarioFreshness(run, selected);
+        const isDeletedFailSrc = Boolean((selected.sourceFreshness && selected.sourceFreshness.state === 'deleted') || (selectedFreshness && selectedFreshness.state === 'deleted'));
+        const isStaleFailSrc = Boolean((selected.sourceFreshness && selected.sourceFreshness.state === 'modified') || (selectedFreshness && selectedFreshness.state === 'modified'));
         const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedFailSrc && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebug = Boolean(canRerun && run.capabilities.debugging);
         const rerunHint = !snapshot.isWorkspaceTrusted
@@ -452,7 +453,15 @@ export function getFailuresViewScript(): string {
                             : (isHookOrProcessFailure
                                 ? 'This failure was reported outside a Gherkin step (such as a lifecycle hook or runner process error).'
                                 : 'The runner reported a scenario failure without emitting individual step events.')))));
-        const stepSeqHtml = selected.steps.length > 0
+        const stepSeqHtml = selected.detailsDeferred
+            ? '<div class="timeline-empty-banner" role="status" aria-busy="true" data-loading-scenario-detail="' + escAttr(selected.id) + '" style="margin-top:14px;">' +
+                '<span class="timeline-empty-icon running" aria-hidden="true">●</span>' +
+                '<div style="flex:1;min-width:0;">' +
+                    '<div style="font-weight:600;font-size:12.5px;">Loading scenario details...</div>' +
+                    '<div style="font-size:11.5px;color:var(--ei-muted);margin-top:3px;line-height:1.48;">Fetching full step trail, stack trace, and captured output for this scenario.</div>' +
+                '</div>' +
+              '</div>'
+            : (selected.steps.length > 0
             ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
                 '<div class="step-trail">' + selected.steps.map(st => {
                     const note = (st.status === 'skipped' || st.status === 'not_executed' || st.status === 'unknown' || st.status === 'cancelled')
@@ -473,12 +482,12 @@ export function getFailuresViewScript(): string {
                         (errLoc && isSafeSourceUri(errLoc.uri) && run.capabilities.sourceNavigation
                             ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + escAttr(errLoc.uri) + '" data-line="' + safeLine(errLoc.line, 1) + '">' + svgIcon('alert', 12) + '<span>Open ' + esc(errLocLabel) + '</span></button>'
                             : '') +
-                        ((run.capabilities.executionLogs || (run.output && run.output.trim().length > 0))
+                        ((run.capabilities.executionLogs || run.hasOutput || (run.output && run.output.trim().length > 0))
                             ? '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Runner Output</span></button>'
                             : '') +
                     '</div>' +
                 '</div>' +
-              '</div>';
+              '</div>');
 
         const failedStepIndex = failedStep ? selected.steps.indexOf(failedStep) : -1;
         const failedStepLine = failedStep && failedStep.location && failedStep.location.line > 0
@@ -488,7 +497,9 @@ export function getFailuresViewScript(): string {
             ? (failedStepIndex >= 0
                 ? (' · failed at step ' + (failedStepIndex + 1) + (failedStepLine ? ' (line ' + failedStepLine + ')' : ''))
                 : (failedStepLine ? ' · failed at line ' + failedStepLine : ''))
-            : '';
+            : (selected.failedStepSummary && selected.failedStepSummary.line
+                ? (' · failed at line ' + selected.failedStepSummary.line)
+                : '');
 
         const detailPane = '<section class="section-card" aria-label="Failure details">' +
             '<div class="failure-detail-header">' +

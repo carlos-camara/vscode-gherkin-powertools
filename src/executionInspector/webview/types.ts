@@ -70,11 +70,38 @@ export interface InspectorStepView extends StepExecution {
     error?: InspectorErrorView;
 }
 
-export interface InspectorScenarioView extends Omit<ScenarioExecution, 'steps' | 'error' | 'output'> {
+export interface InspectorScenarioStepCounts {
+    passed: number;
+    failed: number;
+    skipped: number;
+}
+
+export interface InspectorFailedStepSummary {
+    keyword?: string;
+    text: string;
+    line?: number;
+    isHook?: boolean;
+}
+
+export interface InspectorScenarioView extends Omit<ScenarioExecution, 'steps' | 'error' | 'output' | 'workspaceId' | 'framework' | 'scenarioId' | 'timingComplete'> {
+    workspaceId?: string;
+    framework?: string;
+    scenarioId?: string;
+    timingComplete?: boolean;
     steps: InspectorStepView[];
     error?: InspectorErrorView;
     output: string;
     sourceFreshness?: ScenarioSourceFreshness;
+    /** True when heavy per-scenario details (steps, full stack trace, scenario output) are deferred until requested. */
+    detailsDeferred?: boolean;
+    /** Total recorded step count (present even when `steps` is deferred). */
+    stepCount?: number;
+    /** Compact step status counts for failed-scenario summary cards when `steps` is deferred. */
+    stepCounts?: InspectorScenarioStepCounts;
+    /** Redacted headline of the failing step for compact failure cards when `steps` is deferred. */
+    failedStepSummary?: InspectorFailedStepSummary;
+    /** True when this scenario captured non-empty output in the store. */
+    hasOutput?: boolean;
 }
 
 export interface InspectorRunDetail {
@@ -90,6 +117,8 @@ export interface InspectorRunDetail {
     isHistorical: boolean;
     hasStaleSources?: boolean;
     hasDeletedSources?: boolean;
+    /** Deduplicated non-current source freshness map keyed by featureUri for compact deferred snapshots. */
+    sourceFreshnessByUri?: Record<string, ScenarioSourceFreshness>;
     capabilities: ExecutionCapabilities;
     availability: ExecutionMetadataAvailability;
     fingerprint?: ExecutionFingerprint;
@@ -112,6 +141,10 @@ export interface InspectorRunDetail {
     outlineResultsByScenarioId?: Record<string, ScenarioOutlineResultsView>;
     scenarios: InspectorScenarioView[];
     output: string;
+    /** True when full run output is deferred until the Output Drawer is opened. */
+    outputDeferred?: boolean;
+    /** True when this run has non-empty execution output stored on the host. */
+    hasOutput?: boolean;
     outputTruncated?: boolean;
     outputOmittedChars?: number;
     memoryTrimmed?: boolean;
@@ -120,6 +153,8 @@ export interface InspectorRunDetail {
 }
 
 export interface InspectorSnapshot {
+    /** Monotonic snapshot revision emitted by the controller to guard on-demand detail responses. */
+    revision?: number;
     runs: InspectorRunSummary[];
     selectedRun?: InspectorRunDetail;
     selection: ExecutionSelectionState;
@@ -135,6 +170,8 @@ export interface InspectorUpdateMetrics {
     incrementalPatchesSent: number;
     selectionPatchesSent: number;
     outputPatchesSent: number;
+    detailPatchesSent: number;
+    staleDetailRequestsIgnored: number;
     skippedWhileHidden: number;
     droppedDeliveries: number;
     coalescedEvents: number;
@@ -164,6 +201,24 @@ export type InspectorHostMessage =
         outputDelta: string;
         scenarioId?: string;
         scenarioOutputDelta?: string;
+    }
+    | {
+        protocolVersion: WebviewProtocolVersion;
+        type: 'scenario_detail_patch';
+        version: number;
+        runId: string;
+        revision: number;
+        scenario: InspectorScenarioView;
+    }
+    | {
+        protocolVersion: WebviewProtocolVersion;
+        type: 'run_output_patch';
+        version: number;
+        runId: string;
+        revision: number;
+        output: string;
+        outputTruncated?: boolean;
+        outputOmittedChars?: number;
     };
 
 export type InspectorWebviewMessage =
@@ -177,6 +232,8 @@ export type InspectorWebviewMessage =
     | { protocolVersion?: WebviewProtocolVersion; type: 'openSource'; uri: string; line?: number }
     | { protocolVersion?: WebviewProtocolVersion; type: 'openStepImplementation'; runId: string; scenarioId: string; stepId: string }
     | { protocolVersion?: WebviewProtocolVersion; type: 'resolveStepImpl'; runId: string; scenarioId: string; stepId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'requestScenarioDetail'; runId: string; revision: number; scenarioId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'requestRunOutput'; runId: string; revision: number }
     | { protocolVersion?: WebviewProtocolVersion; type: 'copyText'; text: string; label?: string }
     | { protocolVersion?: WebviewProtocolVersion; type: 'rerunScenario'; runId: string; scenarioId: string }
     | { protocolVersion?: WebviewProtocolVersion; type: 'rerunFailed'; runId: string }
