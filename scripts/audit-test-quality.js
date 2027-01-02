@@ -297,6 +297,7 @@ function auditRepositoryTestQuality(repoRoot) {
     // 1. Verify coverage configuration integrity
     const pkgPath = path.join(repoRoot, 'package.json');
     const filterLcovPath = path.join(repoRoot, 'scripts', 'filter-lcov.js');
+    const reportCovJsPath = path.join(repoRoot, 'scripts', 'report-coverage.js');
     const reportCovPath = path.join(repoRoot, '.github', 'scripts', 'report-coverage.sh');
 
     if (!fs.existsSync(pkgPath)) {
@@ -321,6 +322,9 @@ function auditRepositoryTestQuality(repoRoot) {
     if (!fs.existsSync(filterLcovPath)) {
         violations.push({ file: 'scripts/filter-lcov.js', kind: 'missing-config', severity: 'error', message: 'scripts/filter-lcov.js not found.' });
     }
+    if (!fs.existsSync(reportCovJsPath)) {
+        violations.push({ file: 'scripts/report-coverage.js', kind: 'missing-config', severity: 'error', message: 'scripts/report-coverage.js not found.' });
+    }
     if (fs.existsSync(reportCovPath)) {
         const sh = fs.readFileSync(reportCovPath, 'utf8');
         if (!sh.includes('MIN_COVERAGE') || !sh.includes('MIN_BRANCH_COVERAGE')) {
@@ -329,6 +333,14 @@ function auditRepositoryTestQuality(repoRoot) {
                 kind: 'coverage-gate',
                 severity: 'error',
                 message: 'report-coverage.sh must enforce both MIN_COVERAGE (lines) and MIN_BRANCH_COVERAGE (branches).'
+            });
+        }
+        if (/\bbc\b/.test(sh) || !sh.includes('report-coverage.js')) {
+            violations.push({
+                file: '.github/scripts/report-coverage.sh',
+                kind: 'coverage-gate',
+                severity: 'error',
+                message: 'report-coverage.sh must validate thresholds deterministically via scripts/report-coverage.js without relying on external bc.'
             });
         }
     }
