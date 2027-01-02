@@ -766,21 +766,9 @@ suite('Contextual Feature Discovery Test Suite', () => {
     });
 
     test('End-to-end integration with real VS Code executeCodeActionProvider resolves Behave Quick Fix without guessing', async () => {
-        // Restore real VS Code document/editor/command APIs for this integration check
         const originals = (service as any)._originals;
-        if (origActiveEditorDesc) {
-            Object.defineProperty(vscode.window, 'activeTextEditor', origActiveEditorDesc);
-        }
-        if (origTextDocumentsDesc) {
-            Object.defineProperty(vscode.workspace, 'textDocuments', origTextDocumentsDesc);
-        }
-        if (origIsTrustedDesc) {
-            Object.defineProperty(vscode.workspace, 'isTrusted', origIsTrustedDesc);
-        }
-        (vscode.workspace as any).openTextDocument = originals.openTextDocument;
-        (vscode.window as any).showTextDocument = originals.showTextDocument;
 
-        await getRegisteredCommandsSet(); // Ensure extension and GherkinCodeActionProvider are active
+        await getRegisteredCommandsSet(); // Ensure extension and VS Code CodeAction infrastructure are active
 
         const realDoc = await originals.openTextDocument.call(vscode.workspace, {
             language: 'feature',
@@ -791,7 +779,12 @@ suite('Contextual Feature Discovery Test Suite', () => {
                 '    When a real missing step two'
             ].join('\n')
         });
-        await originals.showTextDocument.call(vscode.window, realDoc);
+
+        // Keep test-owned document/editor/trust descriptors active so earlier suites in the
+        // full Extension Host run cannot affect active editor or Workspace Trust state.
+        mockWorkspaceTrusted = true;
+        mockOpenDocuments = [realDoc];
+        mockActiveEditor = { document: realDoc } as vscode.TextEditor;
 
         // Register a live GherkinCodeActionProvider bound to this test's diagnosticRegistry
         // so real vscode.executeCodeActionProvider exercises the actual provider pipeline.
@@ -825,19 +818,34 @@ suite('Contextual Feature Discovery Test Suite', () => {
         diagnosticRegistry.set(realDoc.uri.toString(), [diag1, diag2]);
         mockDiagnosticsByUri.set(realDoc.uri.toString(), [diag1, diag2]);
 
+        let resolveCompleted!: () => void;
+        const completed = new Promise<void>(resolve => {
+            resolveCompleted = resolve;
+        });
+
         const dispatchedCreateCalls: Array<{ command: string; args: any[] }> = [];
+        (vscode.window as any).showWarningMessage = async (message: string) => {
+            warningMessagesShown.push(message);
+            resolveCompleted();
+            return undefined;
+        };
         (vscode.commands as any).executeCommand = async (command: string, ...args: any[]) => {
             if (command === 'vscode.executeCodeActionProvider') {
+                // Re-seed right before invoking the live provider in case a background linter pass
+                // from the Extension Host flushed diagnostics for this untitled document.
+                diagnosticRegistry.set(realDoc.uri.toString(), [diag1, diag2]);
                 return originals.executeCommand.call(vscode.commands, command, ...args);
             }
             dispatchedCreateCalls.push({ command, args });
+            resolveCompleted();
             return undefined;
         };
 
         try {
             (service as any).onDidSaveTextDocument(realDoc);
-            await new Promise(resolve => setTimeout(resolve, 250));
+            await completed;
 
+            assert.deepStrictEqual(warningMessagesShown, [], 'Expected zero warnings during real CodeActionProvider flow');
             assert.strictEqual(dispatchedCreateCalls.length, 1, 'Expected real CodeActionProvider to resolve one explicit step-generation command');
             assert.strictEqual(dispatchedCreateCalls[0].command, GherkinPowerToolsCommands.createStepDefinition.id);
             assert.strictEqual(dispatchedCreateCalls[0].args[0], 'a real missing step one');
