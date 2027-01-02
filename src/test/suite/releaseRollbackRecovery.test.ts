@@ -163,12 +163,14 @@ function createCandidateFixture(
     const vsixBytes = Buffer.from(`PK\x03\x04fixture-${version}`);
     const sha256 = sha256Buffer(vsixBytes);
 
+    const releaseNotes = `### Fixed\n- Candidate ${version}\n`;
+    const releaseNotesSha256 = sha256Buffer(releaseNotes);
     fs.writeFileSync(path.join(dirPath, vsixName), vsixBytes);
-    fs.writeFileSync(path.join(dirPath, 'release_notes.md'), `### Fixed\n- Candidate ${version}\n`, 'utf8');
+    fs.writeFileSync(path.join(dirPath, 'release_notes.md'), releaseNotes, 'utf8');
     fs.writeFileSync(path.join(dirPath, 'checksums.txt'), `${sha256}  ${vsixName}\n`, 'utf8');
     fs.writeFileSync(
         path.join(dirPath, 'provenance.json'),
-        JSON.stringify({ version, tag: `v${version}`, vsixName, sha256, commit }, null, 2),
+        JSON.stringify({ provenanceSchemaVersion: 2, version, tag: `v${version}`, vsixName, sha256, releaseNotesSha256, commit }, null, 2),
         'utf8'
     );
 

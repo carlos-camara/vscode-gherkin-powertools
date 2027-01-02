@@ -73,16 +73,20 @@ function createSyntheticCandidate(
     const vsixPath = path.join(dirPath, vsixName);
     const vsixBytes = overrides?.vsixBytes ?? Buffer.from(`PK\x03\x04synthetic-rc-${version}-${Date.now()}`);
     const sha256 = sha256Buffer(vsixBytes);
+    const releaseNotes = `### Added\n- Verified RC ${version}\n`;
+    const releaseNotesSha256 = sha256Buffer(releaseNotes);
 
     fs.writeFileSync(vsixPath, vsixBytes);
-    fs.writeFileSync(path.join(dirPath, 'release_notes.md'), `### Added\n- Verified RC ${version}\n`, 'utf8');
+    fs.writeFileSync(path.join(dirPath, 'release_notes.md'), releaseNotes, 'utf8');
     fs.writeFileSync(path.join(dirPath, 'checksums.txt'), `${sha256}  ${vsixName}\n`, 'utf8');
 
     const provenance: Record<string, unknown> = {
+        provenanceSchemaVersion: 2,
         version,
         tag: `v${version}`,
         vsixName,
         sha256,
+        releaseNotesSha256,
         commit,
         builtAt: '2026-12-22T12:00:00.000Z'
     };
@@ -101,6 +105,7 @@ function createSyntheticCandidate(
             commit: overrides.smokeCommit ?? commit,
             vsixName,
             sha256: overrides.smokeSha256 ?? sha256,
+            releaseNotesSha256,
             contentDigest: overrides.contentDigest ?? null,
             installMethod: 'vscode-cli',
             checks: [
@@ -431,5 +436,150 @@ suite('Release Candidate Build & Smoke Testing Suite', function () {
         const badCli = runRcCli(['--mode', 'invalid-mode', '--artifact-dir', bogusDir]);
         assert.strictEqual(badCli.status, 2);
         assert.strictEqual(fs.existsSync(bogusDir), false, 'Invalid CLI invocation must not create directories');
+    });
+
+    test('Release notes digest binds release_notes.md to provenance across verify, gate, publish, and distinguishes legacy v1 candidates', () => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const publishVerifier = require('../../../scripts/verify-publish-artifact.js');
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const releaseNotesModule = require('../../../scripts/verify-release-notes.js');
+
+        assert.strictEqual(typeof releaseNotesModule.extractReleaseNotesForVersion, 'function');
+        assert.strictEqual(typeof releaseNotesModule.computeReleaseNotesSha256, 'function');
+
+        // 1. Two identical temp RC directories differing ONLY in release_notes.md
+        const origDir = makeTempDir('gpt-rc-notes-orig-');
+        const swappedDir = makeTempDir('gpt-rc-notes-swapped-');
+        const fixture = createSyntheticCandidate(origDir, { smokeStatus: 'passed' });
+        for (const entry of fs.readdirSync(origDir)) {
+            fs.copyFileSync(path.join(origDir, entry), path.join(swappedDir, entry));
+        }
+
+        // Swap ONLY release_notes.md; VSIX bytes and SHA-256 remain strictly identical
+        fs.writeFileSync(path.join(swappedDir, 'release_notes.md'), 'Notes from different candidate\n', 'utf8');
+        assert.strictEqual(
+            sha256Buffer(fs.readFileSync(path.join(origDir, fixture.vsixName))),
+            sha256Buffer(fs.readFileSync(path.join(swappedDir, fixture.vsixName))),
+            'VSIX SHA-256 must remain identical between original and notes-swapped candidate directories'
+        );
+
+        const verifyOrig = runRcCli([
+            '--mode', 'verify',
+            '--artifact-dir', origDir,
+            '--expected-commit', fixture.commit,
+            '--expected-version', fixture.version
+        ]);
+        const verifySwapped = runRcCli([
+            '--mode', 'verify',
+            '--artifact-dir', swappedDir,
+            '--expected-commit', fixture.commit,
+            '--expected-version', fixture.version
+        ]);
+        assert.strictEqual(verifyOrig.status, 0, `Original candidate must pass --mode verify: ${verifyOrig.stderr}`);
+        assert.notStrictEqual(
+            verifySwapped.status,
+            0,
+            'Swapped release_notes.md must fail --mode verify even when VSIX SHA-256 is unchanged'
+        );
+        assert.match(verifySwapped.stderr, /RELEASE_NOTES_HASH_MISMATCH/);
+
+        // 2. Post-modification (appending a single line), empty, and missing release_notes.md are rejected by verify, gate, and publish
+        const modifiedDir = makeTempDir('gpt-rc-notes-modified-');
+        const emptyDir = makeTempDir('gpt-rc-notes-empty-');
+        const missingDir = makeTempDir('gpt-rc-notes-missing-');
+        for (const dir of [modifiedDir, emptyDir, missingDir]) {
+            for (const entry of fs.readdirSync(origDir)) {
+                fs.copyFileSync(path.join(origDir, entry), path.join(dir, entry));
+            }
+        }
+        fs.appendFileSync(path.join(modifiedDir, 'release_notes.md'), '\n- Post-hoc edit\n', 'utf8');
+        fs.writeFileSync(path.join(emptyDir, 'release_notes.md'), '   \n', 'utf8');
+        fs.unlinkSync(path.join(missingDir, 'release_notes.md'));
+
+        for (const [label, dir, expectedCode] of [
+            ['swapped', swappedDir, 'RELEASE_NOTES_HASH_MISMATCH'],
+            ['modified', modifiedDir, 'RELEASE_NOTES_HASH_MISMATCH'],
+            ['empty', emptyDir, 'EMPTY_ARTIFACT'],
+            ['missing', missingDir, 'MISSING_ARTIFACT']
+        ] as const) {
+            const rcCheck = rcSmokeModule.verifyCandidateFreshness(dir, {
+                expectedCommit: fixture.commit,
+                expectedVersion: fixture.version
+            });
+            assert.strictEqual(rcCheck.passed, false, `verifyCandidateFreshness must reject ${label} release_notes.md`);
+            assert.ok(
+                rcCheck.violations.some((v: RcViolation) => v.code === expectedCode),
+                `Expected ${expectedCode} for ${label}, got: ${JSON.stringify(rcCheck.violations)}`
+            );
+
+            const gateCheck = gateModule.verifyReleaseArtifacts(dir, {
+                expectedCommit: fixture.commit,
+                expectedVersion: fixture.version
+            });
+            assert.strictEqual(gateCheck.passed, false, `verifyReleaseArtifacts must reject ${label} release_notes.md`);
+            assert.ok(
+                gateCheck.violations.some((v: RcViolation) => v.code === expectedCode),
+                `Gate expected ${expectedCode} for ${label}, got: ${JSON.stringify(gateCheck.violations)}`
+            );
+
+            assert.throws(
+                () =>
+                    publishVerifier.verifyPublishArtifact({
+                        workspaceRoot: dir,
+                        env: { GITHUB_SHA: fixture.commit },
+                        requireReleaseNotes: true
+                    }),
+                /Release Notes|release_notes\.md/i,
+                `verifyPublishArtifact must reject ${label} release_notes.md before publish`
+            );
+        }
+
+        // Valid original passes gate and publish verifier cleanly
+        const validGate = gateModule.verifyReleaseArtifacts(origDir, {
+            expectedCommit: fixture.commit,
+            expectedVersion: fixture.version,
+            requireSmokeReport: true
+        });
+        assert.strictEqual(validGate.passed, true, `Valid original candidate must pass gate: ${JSON.stringify(validGate.violations)}`);
+        const validPublish = publishVerifier.verifyPublishArtifact({
+            workspaceRoot: origDir,
+            env: { GITHUB_SHA: fixture.commit },
+            requireReleaseNotes: true
+        });
+        assert.strictEqual(validPublish.provenance.releaseNotesSha256, sha256Buffer(fs.readFileSync(path.join(origDir, 'release_notes.md'))));
+
+        // 3. Historical v1 candidate (no provenanceSchemaVersion / no releaseNotesSha256) is explicitly distinguished:
+        //    rejected by default, allowed ONLY with explicit allowLegacyProvenance opt-in
+        const legacyDir = makeTempDir('gpt-rc-notes-legacy-v1-');
+        for (const entry of fs.readdirSync(origDir)) {
+            fs.copyFileSync(path.join(origDir, entry), path.join(legacyDir, entry));
+        }
+        const legacyProv = JSON.parse(fs.readFileSync(path.join(legacyDir, 'provenance.json'), 'utf8'));
+        delete legacyProv.provenanceSchemaVersion;
+        delete legacyProv.releaseNotesSha256;
+        fs.writeFileSync(path.join(legacyDir, 'provenance.json'), JSON.stringify(legacyProv, null, 2), 'utf8');
+
+        const legacyDefault = rcSmokeModule.verifyCandidateFreshness(legacyDir, {
+            expectedCommit: fixture.commit,
+            expectedVersion: fixture.version
+        });
+        assert.strictEqual(legacyDefault.passed, false, 'Legacy v1 candidate without releaseNotesSha256 must fail by default');
+        assert.ok(
+            legacyDefault.violations.some((v: RcViolation) => v.code === 'MISSING_RELEASE_NOTES_DIGEST'),
+            `Expected MISSING_RELEASE_NOTES_DIGEST, got: ${JSON.stringify(legacyDefault.violations)}`
+        );
+
+        const legacyOptIn = rcSmokeModule.verifyCandidateFreshness(legacyDir, {
+            expectedCommit: fixture.commit,
+            expectedVersion: fixture.version,
+            allowLegacyProvenance: true
+        });
+        assert.strictEqual(legacyOptIn.passed, true, 'Legacy v1 candidate should be accepted only when allowLegacyProvenance is explicitly set');
+
+        // 4. Centralized extraction matches between CHANGELOG.md and both CI/local provenance producers
+        const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
+        const extracted = releaseNotesModule.extractReleaseNotesForVersion(path.join(REPO_ROOT, 'CHANGELOG.md'), pkg.version);
+        assert.ok(extracted.length > 0);
+        assert.strictEqual(releaseNotesModule.computeReleaseNotesSha256(extracted), sha256Buffer(extracted));
     });
 });
