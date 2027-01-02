@@ -160,6 +160,22 @@ suite('Module Architecture, Circular Dependencies & Shared Helpers Audit Test Su
         // Verify execution.ts uses canonical stripAnsi instead of a private duplicate
         const executionSrc = fs.readFileSync(path.join(srcRoot, 'execution.ts'), 'utf8');
         assert.strictEqual(executionSrc.includes('function stripAnsiCodes'), false);
+
+        // Verify executionTargetPlanner.ts stays strictly free of vscode imports and is wired into testController.ts
+        const plannerPath = path.join(srcRoot, 'executionTargetPlanner.ts');
+        assert.ok(fs.existsSync(plannerPath), 'src/executionTargetPlanner.ts must exist');
+        const plannerSrc = fs.readFileSync(plannerPath, 'utf8');
+        assert.strictEqual(
+            /\bfrom\s+['"]vscode['"]|require\(\s*['"]vscode['"]\s*\)/.test(plannerSrc),
+            false,
+            'executionTargetPlanner.ts must not import vscode'
+        );
+        const testControllerSrc = fs.readFileSync(path.join(srcRoot, 'testController.ts'), 'utf8');
+        assert.ok(
+            testControllerSrc.includes("from './executionTargetPlanner'") &&
+                testControllerSrc.includes('planExecutionTargets('),
+            'testController.ts must delegate target planning to executionTargetPlanner.ts'
+        );
     });
 
     test('Activation order: decoupled statistics, history, antiPatternEngine, and shared helpers initialize in any order', () => {
