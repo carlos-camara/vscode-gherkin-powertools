@@ -23,6 +23,7 @@ import {
 } from '../../frameworks/pytestBddCollection';
 import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
 import {
+    PytestBddIndexingMetrics,
     buildOutlineRowValueKey,
     exampleParamsMatchOutlineRow,
     inspectPytestUserFilters,
@@ -30,7 +31,10 @@ import {
     resolvePytestBddSelectionPlan
 } from '../../frameworks/pytestBddSelection';
 import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
-import { classifyPytestBddScenarioOrExampleForTree } from '../../frameworks/testExplorerMetadata';
+import {
+    classifyPytestBddScenarioOrExampleForTree,
+    createPytestBddCollectionReportIndex
+} from '../../frameworks/testExplorerMetadata';
 import { GherkinTestController } from '../../testController';
 import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
 
@@ -1460,5 +1464,248 @@ suite('pytest-bdd Exact Selection, Filter Conflicts & Rerun', () => {
         const blockedDebug = await controller.debugTarget(featUri, 7);
         assert.strictEqual(blockedDebug.executed, false);
         assert.strictEqual(debugCapturedNodeIds.length, 2, 'Blocked debug must not invoke debugTarget');
+    });
+
+    test('indexes a pytest-bdd collection once with linear O(N) scans, O(1) URI canonicalizations, single binding-group build, cancellation, and root eviction', async () => {
+        const rootUri = 'file:///ws/perf-root';
+        const featUri = 'file:///ws/perf-root/features/large.feature';
+        const bindingGraph = buildPytestBddBindingGraph({
+            projectRootUri: rootUri,
+            features: [],
+            modules: []
+        });
+
+        const buildOutlineReport = (rowCount: number, tag: string): PytestBddCollectionReport => {
+            const items: PytestBddCollectedItem[] = [];
+            for (let i = 0; i < rowCount; i++) {
+                const idVal = `id-${i}`;
+                items.push(
+                    makeCollectedItem({
+                        nodeid: `tests/test_large.py::test_row[${idVal}]`,
+                        modulePath: '/ws/perf-root/tests/test_large.py',
+                        moduleCanonicalUri: 'file:///ws/perf-root/tests/test_large.py',
+                        functionName: 'test_row',
+                        featurePath: '/ws/perf-root/features/large.feature',
+                        featureCanonicalUri: featUri,
+                        scenarioName: 'Large Outline',
+                        scenarioLine: 2,
+                        isOutline: true,
+                        callspecId: idVal,
+                        exampleIndex: i,
+                        exampleParams: { id: idVal },
+                        exampleParamsTruncated: false
+                    })
+                );
+            }
+            const colId = `idx-${tag}-${rowCount}`;
+            return {
+                collectionId: colId,
+                projectRootCanonicalUri: rootUri,
+                rootPath: '/ws/perf-root',
+                exitCode: 0,
+                items,
+                identityMap: new CollectionIdentityMap(colId, rootUri, 'pytest-bdd'),
+                ordinaryPytestItemCount: 0,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                deselectedBddNodeIds: [],
+                collectionErrors: [],
+                unresolvedItemCount: 0,
+                warnings: [],
+                truncatedExampleItemCount: 0,
+                inventory: {
+                    frameworkId: 'pytest-bdd',
+                    cases: [],
+                    warnings: []
+                },
+                stdout: '',
+                stderr: ''
+            };
+        };
+
+        // 1. Stable hardware-independent cost metrics across N = 500, 1,000, and 2,000 rows
+        const scansByN = new Map<number, number>();
+        for (const n of [500, 1000, 2000]) {
+            const report = buildOutlineReport(n, `linear-${n}`);
+            const metrics: PytestBddIndexingMetrics = {
+                reportItemScans: 0,
+                uriCanonicalizations: 0,
+                bindingGroupBuilds: 0,
+                indexBuilds: 0
+            };
+
+            for (let i = 0; i < n; i++) {
+                const idVal = `id-${i}`;
+                const cls = classifyPytestBddScenarioOrExampleForTree({
+                    kind: 'example',
+                    featureCanonicalUri: featUri,
+                    projectRootCanonicalUri: rootUri,
+                    scenarioName: 'Large Outline',
+                    scenarioLine: 2,
+                    scenarioOrdinal: 0,
+                    bindingGraph,
+                    collectionReport: report,
+                    metrics,
+                    exampleRow: {
+                        columns: ['id'],
+                        values: [idVal],
+                        rowIndexInOutline: i,
+                        totalOutlineRows: n,
+                        duplicateOccurrenceIndex: 0,
+                        totalDuplicateOccurrences: 1
+                    }
+                });
+                assert.strictEqual(cls.metadata.runnable, true, `Row ${i} of ${n} must be runnable`);
+                assert.deepStrictEqual(cls.metadata.collectedNodeIds, [`tests/test_large.py::test_row[${idVal}]`]);
+            }
+
+            scansByN.set(n, metrics.reportItemScans);
+            assert.strictEqual(metrics.indexBuilds, 1, `N=${n}: report must be indexed exactly once`);
+            assert.strictEqual(metrics.reportItemScans, n, `N=${n}: report items must be scanned linearly once (O(N), never O(N^2))`);
+            assert.strictEqual(metrics.uriCanonicalizations, 1, `N=${n}: shared feature URI must be canonicalized once`);
+            assert.strictEqual(metrics.bindingGroupBuilds, 1, `N=${n}: outline binding groups must be built once`);
+        }
+
+        // Doubling N from 1,000 -> 2,000 keeps total report scans strictly linear (2x, never 4x)
+        assert.strictEqual(scansByN.get(2000)! / scansByN.get(1000)!, 2);
+        assert.strictEqual(scansByN.get(1000)! / scansByN.get(500)!, 2);
+
+        // 2. Incomplete/truncated identities must NEVER be reused for speed; duplicates preserve exact occurrence order
+        const edgeReport: PytestBddCollectionReport = {
+            ...buildOutlineReport(0, 'edge'),
+            items: [
+                makeCollectedItem({
+                    nodeid: 'tests/test_edge.py::test_dup[same-0]',
+                    featureCanonicalUri: featUri,
+                    scenarioName: 'Dup Outline',
+                    scenarioLine: 10,
+                    isOutline: true,
+                    exampleParams: { item: 'same' },
+                    exampleParamsTruncated: false
+                }),
+                makeCollectedItem({
+                    nodeid: 'tests/test_edge.py::test_dup[same-1]',
+                    featureCanonicalUri: featUri,
+                    scenarioName: 'Dup Outline',
+                    scenarioLine: 10,
+                    isOutline: true,
+                    exampleParams: { item: 'same' },
+                    exampleParamsTruncated: false
+                }),
+                makeCollectedItem({
+                    nodeid: 'tests/test_edge.py::test_trunc[0]',
+                    featureCanonicalUri: featUri,
+                    scenarioName: 'Truncated Outline',
+                    scenarioLine: 20,
+                    isOutline: true,
+                    exampleParams: { payload: `${'a'.repeat(500)}... [truncated]` },
+                    exampleParamsTruncated: true,
+                    exampleParamsTruncation: {
+                        truncated: true,
+                        columnsTruncated: false,
+                        valuesTruncated: true,
+                        keysTruncated: false,
+                        totalColumnCount: 1,
+                        retainedColumnCount: 1,
+                        maxColumns: 50,
+                        maxCellChars: 500,
+                        truncatedValueColumns: ['payload']
+                    }
+                })
+            ]
+        };
+        const edgeIndex = createPytestBddCollectionReportIndex(edgeReport);
+        assert.ok(edgeIndex, 'Expected valid immutable collection index');
+
+        const dup0 = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'example',
+            featureCanonicalUri: featUri,
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Dup Outline',
+            scenarioLine: 10,
+            scenarioOrdinal: 0,
+            bindingGraph,
+            collectionReport: edgeReport,
+            collectionIndex: edgeIndex,
+            exampleRow: {
+                columns: ['item'],
+                values: ['same'],
+                rowIndexInOutline: 0,
+                totalOutlineRows: 2,
+                duplicateOccurrenceIndex: 0,
+                totalDuplicateOccurrences: 2
+            }
+        });
+        const dup1 = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'example',
+            featureCanonicalUri: featUri,
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Dup Outline',
+            scenarioLine: 10,
+            scenarioOrdinal: 0,
+            bindingGraph,
+            collectionReport: edgeReport,
+            collectionIndex: edgeIndex,
+            exampleRow: {
+                columns: ['item'],
+                values: ['same'],
+                rowIndexInOutline: 1,
+                totalOutlineRows: 2,
+                duplicateOccurrenceIndex: 1,
+                totalDuplicateOccurrences: 2
+            }
+        });
+        assert.deepStrictEqual(dup0.metadata.collectedNodeIds, ['tests/test_edge.py::test_dup[same-0]']);
+        assert.deepStrictEqual(dup1.metadata.collectedNodeIds, ['tests/test_edge.py::test_dup[same-1]']);
+
+        const truncBlocked = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'example',
+            featureCanonicalUri: featUri,
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Truncated Outline',
+            scenarioLine: 20,
+            scenarioOrdinal: 0,
+            bindingGraph,
+            collectionReport: edgeReport,
+            collectionIndex: edgeIndex,
+            exampleRow: {
+                columns: ['payload'],
+                values: [`${'a'.repeat(500)}Z`],
+                rowIndexInOutline: 0,
+                totalOutlineRows: 1,
+                duplicateOccurrenceIndex: 0,
+                totalDuplicateOccurrences: 1
+            }
+        });
+        assert.strictEqual(truncBlocked.metadata.runnable, false, 'Truncated item without exampleIndex must remain blocked even when indexed');
+        assert.deepStrictEqual(truncBlocked.metadata.collectedNodeIds, []);
+
+        // 3. Index builder respects cancellation token cleanly
+        const cancelledIndex = createPytestBddCollectionReportIndex(buildOutlineReport(500, 'cancel'), {
+            token: { isCancellationRequested: true }
+        });
+        assert.strictEqual(cancelledIndex, undefined, 'Cancelled index build must abort cleanly and return undefined');
+
+        // 4. GherkinTestController manages index per root/generation and releases it on root removal
+        const cfg = createConfigService();
+        const ctrl = new GherkinTestController(
+            { subscriptions: [], extensionPath: REPO_ROOT } as unknown as vscode.ExtensionContext,
+            cfg,
+            `col-index-lifecycle-${Date.now()}`
+        );
+        disposables.push(ctrl);
+
+        const vsRootUri = vscode.Uri.parse(rootUri);
+        await ctrl.applyPytestBddCollectionReport(vsRootUri, buildOutlineReport(20, 'gen1'));
+        assert.strictEqual(ctrl.getInternalResourceCounts().pytestBddCollectionReportsByRoot, 1);
+        assert.strictEqual(ctrl.getInternalResourceCounts().pytestBddCollectionIndexByRoot, 1);
+
+        await ctrl.applyPytestBddCollectionReport(vsRootUri, buildOutlineReport(20, 'gen2'));
+        assert.strictEqual(ctrl.getInternalResourceCounts().pytestBddCollectionIndexByRoot, 1);
+        assert.strictEqual(ctrl.getPytestBddCollectionReport(vsRootUri)?.collectionId, 'idx-gen2-20');
+
+        ctrl.removeUnderRoot(vsRootUri);
+        assert.strictEqual(ctrl.getInternalResourceCounts().pytestBddCollectionReportsByRoot, 0);
+        assert.strictEqual(ctrl.getInternalResourceCounts().pytestBddCollectionIndexByRoot, 0, 'Removing root must release its collection index');
     });
 });

@@ -55,11 +55,13 @@ import {
     collectPytestBddScenarios
 } from './frameworks/pytestBddCollection';
 import {
+    PytestBddCollectionReportIndex,
     TestItemFrameworkMetadata,
     classifyPytestBddFeatureForTree,
     classifyPytestBddScenarioOrExampleForTree,
     createAmbiguousItemMetadata,
-    createBehaveItemMetadata
+    createBehaveItemMetadata,
+    createPytestBddCollectionReportIndex
 } from './frameworks/testExplorerMetadata';
 import {
     PytestBddSelectionTargetInput,
@@ -155,6 +157,7 @@ export class GherkinTestController {
     private nextFileParseGeneration = 1;
     private testItemFrameworkMetaById = new Map<string, TestItemFrameworkMetadata>();
     private pytestBddCollectionReportsByRoot = new Map<string, PytestBddCollectionReport>();
+    private pytestBddCollectionIndexByRoot = new Map<string, PytestBddCollectionReportIndex>();
     private stalePytestBddRoots = new Set<string>();
     private pytestBddCollectionGenerationByRoot = new Map<string, number>();
     private nextPytestBddCollectionGeneration = 1;
@@ -497,6 +500,11 @@ export class GherkinTestController {
                 this.pytestBddCollectionReportsByRoot.delete(cachedRoot);
             }
         }
+        for (const indexedRoot of Array.from(this.pytestBddCollectionIndexByRoot.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(indexedRoot, normalizedRoot) || indexedRoot === normalizedRoot) {
+                this.pytestBddCollectionIndexByRoot.delete(indexedRoot);
+            }
+        }
         for (const staleRoot of Array.from(this.stalePytestBddRoots)) {
             if (ResourceIdentity.isUriUnderRoot(staleRoot, normalizedRoot) || staleRoot === normalizedRoot) {
                 this.stalePytestBddRoots.delete(staleRoot);
@@ -581,6 +589,7 @@ export class GherkinTestController {
         exampleMetaById: number;
         testItemFrameworkMetaById: number;
         pytestBddCollectionReportsByRoot: number;
+        pytestBddCollectionIndexByRoot: number;
         runOriginItems: number;
         activeCancellationSources: number;
         disposed: boolean;
@@ -597,6 +606,7 @@ export class GherkinTestController {
             exampleMetaById: this.exampleMetaById.size,
             testItemFrameworkMetaById: this.testItemFrameworkMetaById.size,
             pytestBddCollectionReportsByRoot: this.pytestBddCollectionReportsByRoot.size,
+            pytestBddCollectionIndexByRoot: this.pytestBddCollectionIndexByRoot.size,
             runOriginItems: this.runOriginItems.size,
             activeCancellationSources: this.activeCancellationSources.size,
             disposed: this.disposed
@@ -619,6 +629,7 @@ export class GherkinTestController {
         this.exampleMetaById.clear();
         this.testItemFrameworkMetaById.clear();
         this.pytestBddCollectionReportsByRoot.clear();
+        this.pytestBddCollectionIndexByRoot.clear();
         this.stalePytestBddRoots.clear();
         this.pytestBddCollectionGenerationByRoot.clear();
         this.eventBusDisposable?.dispose();
@@ -1039,6 +1050,7 @@ export class GherkinTestController {
         this.stalePytestBddRoots.add(rootCanon);
         if (options?.dropCachedReport) {
             this.pytestBddCollectionReportsByRoot.delete(rootCanon);
+            this.pytestBddCollectionIndexByRoot.delete(rootCanon);
         }
     }
 
@@ -1082,13 +1094,28 @@ export class GherkinTestController {
             return 'rejected_stale_or_cancelled';
         }
         if (result.report) {
+            const reportIndex = createPytestBddCollectionReportIndex(result.report, { token });
+            if (
+                !reportIndex ||
+                !this.isPytestBddCollectionGenerationCurrent(
+                    rootCanon,
+                    expectedGeneration,
+                    rootUri,
+                    hadWorkspaceFolder,
+                    token
+                )
+            ) {
+                return 'rejected_stale_or_cancelled';
+            }
             this.pytestBddCollectionReportsByRoot.set(rootCanon, result.report);
+            this.pytestBddCollectionIndexByRoot.set(rootCanon, reportIndex);
             this.stalePytestBddRoots.delete(rootCanon);
             return 'accepted';
         }
         // Valid (non-superseded) refresh or recollection failed without a report:
         // drop previous cached inventory and mark the root stale so stale nodeids cannot launch.
         this.pytestBddCollectionReportsByRoot.delete(rootCanon);
+        this.pytestBddCollectionIndexByRoot.delete(rootCanon);
         this.stalePytestBddRoots.add(rootCanon);
         return 'failed_without_report';
     }
@@ -1344,6 +1371,7 @@ export class GherkinTestController {
             const fileName = getUriBaseName(fileItem.uri);
             const featureCanonical = canonicalizeResourceUri(targetKey);
             let pytestCollectionReport: PytestBddCollectionReport | undefined;
+            let pytestCollectionIndex: PytestBddCollectionReportIndex | undefined;
 
             const parsedScenarios: Array<{ readonly line: number; readonly name: string; readonly isOutline: boolean }> = [];
             if (docAST?.feature?.children) {
@@ -1386,6 +1414,7 @@ export class GherkinTestController {
             } else if (routing.decision === 'pytest-bdd') {
                 const rootCanon = canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri);
                 pytestCollectionReport = this.pytestBddCollectionReportsByRoot.get(rootCanon);
+                pytestCollectionIndex = this.pytestBddCollectionIndexByRoot.get(rootCanon);
                 const isRootStale = this.stalePytestBddRoots.has(rootCanon);
                 const featureSummary = classifyPytestBddFeatureForTree({
                     fileName,
@@ -1393,6 +1422,7 @@ export class GherkinTestController {
                     projectRootCanonicalUri: rootCanon,
                     bindingGraph: routing.snapshot.bindingGraph,
                     collectionReport: pytestCollectionReport,
+                    collectionIndex: pytestCollectionIndex,
                     isCollectionStale: isRootStale,
                     parsedScenarios
                 });
@@ -1424,6 +1454,7 @@ export class GherkinTestController {
                     projectRootCanonicalUri: rootCanon,
                     bindingGraph: routing.snapshot.bindingGraph,
                     collectionReport: pytestCollectionReport,
+                    collectionIndex: pytestCollectionIndex,
                     isCollectionStale: isRootStale,
                     parsedScenarios
                 });
@@ -1466,6 +1497,7 @@ export class GherkinTestController {
                           projectRootCanonicalUri: canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri),
                           bindingGraph: routing.snapshot.bindingGraph,
                           collectionReport: pytestCollectionReport,
+                          collectionIndex: pytestCollectionIndex,
                           isCollectionStale: this.stalePytestBddRoots.has(
                               canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri)
                           )
@@ -1527,6 +1559,7 @@ export class GherkinTestController {
                   readonly projectRootCanonicalUri: string;
                   readonly bindingGraph: PytestBddBindingGraph;
                   readonly collectionReport?: PytestBddCollectionReport;
+                  readonly collectionIndex?: PytestBddCollectionReportIndex;
                   readonly isCollectionStale?: boolean;
               }
     ) {
@@ -1553,6 +1586,7 @@ export class GherkinTestController {
                 scenarioOrdinal,
                 bindingGraph: routingCtx.bindingGraph,
                 collectionReport: routingCtx.collectionReport,
+                collectionIndex: routingCtx.collectionIndex,
                 isCollectionStale: routingCtx.isCollectionStale
             });
             scenarioItem.description = cls.description;
@@ -1665,6 +1699,7 @@ export class GherkinTestController {
                             scenarioOrdinal,
                             bindingGraph: routingCtx.bindingGraph,
                             collectionReport: routingCtx.collectionReport,
+                            collectionIndex: routingCtx.collectionIndex,
                             isCollectionStale: routingCtx.isCollectionStale,
                             exampleRow: {
                                 columns: [...headerCells],
